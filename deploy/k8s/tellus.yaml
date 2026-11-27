@@ -89,7 +89,7 @@ spec:
             - name: TELLUS_VISION_BACKEND
               value: hyades
             - name: HYADES_VISION_MODEL
-              value: holo3.1
+              value: inkling-2-mini
             - name: HYADES_API_KEY
               valueFrom:
                 secretKeyRef: { name: tellus-secrets, key: hyadesApiKey }
