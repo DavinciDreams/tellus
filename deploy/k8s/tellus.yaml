@@ -84,12 +84,12 @@ spec:
             - name: HYADES_LLM_BASE
               value: https://hyades.gnostr.cloud/v1
             - name: HYADES_LLM_MODEL
-              value: glm-5.1
+              value: qwen4-35b-a3b-refusal-off
             # Vision (world-feedback image analysis) -> Hyades multimodal, replacing the Z.ai vision MCP.
             - name: TELLUS_VISION_BACKEND
               value: hyades
             - name: HYADES_VISION_MODEL
-              value: inkling-2-mini
+              value: qwen4-35b-a3b-refusal-off
             - name: HYADES_API_KEY
               valueFrom:
                 secretKeyRef: { name: tellus-secrets, key: hyadesApiKey }
