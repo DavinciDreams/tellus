@@ -4,6 +4,22 @@ Tellus — the shared 3D web world client (React + Three.js), backed by Hyades.
 Newest first. Versions are the deployed image tag (`192.168.1.187:30500/tellus:<tag>`); a `v<tag>` git tag
 on Gnostr `master` triggers the CI build and rollout.
 
+## 0.8.217 — 2026-12-06
+
+- **The agent camera shows the same land and objects the game does.**
+  - Worlds on an EvoFlow template shape their land from a height image that
+    downloads after the page starts. The camera page never rebuilt terrain
+    when it arrived, so a capture could show a different landscape from the
+    game's. It now rebuilds, and a capture waits briefly for the image.
+  - Placed things are drawn on the ground (ground + their vertical offset),
+    as the game draws them, instead of at their stored height — an agent's
+    own props, stored at height 0, were buried inside hills. Boats and
+    aircraft keep their stored position.
+  - Things without a 3D model use the game's own stand-in shape.
+  - A chunked world with no sea (continental, non-lake templates) no longer
+    gets one drawn across its valleys.
+  - `window.agentView.groundAt(x, z)` reports the rendered ground height.
+
 ## 0.8.216 — 2026-12-06
 
 - **The agent camera page picks up new releases by itself.** One agent-view

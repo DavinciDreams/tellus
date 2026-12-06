@@ -11,15 +11,20 @@ import {
 import {
   applyTellusTerrainState,
   applyWorldTerrainTemplate,
+  isFreeMovingVehicle,
   loadChunkedWorldBounds,
+  onTerrainTemplateLoaded,
   pondWaterLevel,
   rebuildDistantIslandSpecs,
   setChunkedHeightProvider,
 } from "./tellus-terrain";
 import { createChunkRenderer, type ChunkRenderer } from "./tellus-chunk-renderer";
+import { evoflowTerrainSourceFor, evoflowWaterModeFor } from "./tellus-evoflow-terrains";
+import { usesContinentalChunkedTerrain } from "./tellus-large-world-terrain";
 import { POND_CENTER } from "./tellus-constants";
 import {
   createFallbackOceanMaterial,
+  createGeneratedMesh,
   createTerrainGeometry,
   loadGeneratedModel,
 } from "./tellus-scene-builders";
@@ -27,6 +32,7 @@ import { loadRuntimeConfig, runtimeConfig } from "./tellus-runtime-config";
 import type { GeneratedThing, Vec3 } from "./tellus-types";
 import { agentViewCameraPose } from "./agent-view-camera";
 import { agentViewBuildIsStale } from "./agent-view-build";
+import { positionAtGroundRelativeOffset } from "./tellus-grounding";
 import {
   parseLandShapeOverrides,
   parseWorldTemplateId,
@@ -66,6 +72,8 @@ const BUILD_CHECK_MS = (() => {
 /** At most one self-reload in this window, whatever the server says — a hard stop on reload loops. */
 const BUILD_RELOAD_COOLDOWN_MS = 5 * 60_000;
 const BUILD_RELOAD_KEY = "tellus.agentView.reloadedAt";
+/** How long a capture waits for a template's height raster that is still downloading. */
+const TEMPLATE_RASTER_WAIT_MS = 4000;
 /** Re-read the chunks around an agent this often, so sculpting and painting show up in later looks. */
 const CHUNK_REFRESH_MS = 30_000;
 
@@ -166,7 +174,35 @@ const boot = async () => {
     chunkRenderer = createChunkRenderer(scene); // plain vertex-colour material; adds its own group
     const streamed = chunkRenderer;
     setChunkedHeightProvider((x, z) => streamed.sampleHeight(x, z));
+    // Same rule as the game: a continental (non-ocean) chunked world has no sea surface unless its
+    // template is a lake world — drawing one would flood every valley below sea level.
+    ocean.visible = !usesContinentalChunkedTerrain() || evoflowWaterModeFor(template) === "lake";
   }
+
+  // EvoFlow templates shape the land from a height raster that downloads AFTER the template is applied.
+  // Terrain built before it lands uses the fallback profile — a different landscape — so rebuild when it
+  // arrives (the game does the same), and let a capture wait briefly for it.
+  let templateRasterReady = evoflowTerrainSourceFor(template) === null;
+  onTerrainTemplateLoaded(() => {
+    templateRasterReady = true;
+    try {
+      if (chunkRenderer) {
+        chunkRenderer.rebuildTerrain();
+      } else {
+        terrain.geometry.dispose();
+        terrain.geometry = createTerrainGeometry(144);
+        pond.position.y = pondWaterLevel();
+      }
+    } catch {
+      /* keep what is drawn */
+    }
+  });
+  const templateRasterSettled = async (): Promise<void> => {
+    const deadline = Date.now() + TEMPLATE_RASTER_WAIT_MS;
+    while (!templateRasterReady && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  };
   /** Ground height under (x,z): the loaded chunk in a chunked world, else whatever the caller knows. */
   const groundY = (x: number, z: number, fallback: number): number => {
     const sampled = chunkRenderer?.sampleHeight(x, z);
@@ -176,6 +212,7 @@ const boot = async () => {
   const refreshedAt = new Map<string, number>();
   const settleChunksAround = async (x: number, z: number): Promise<void> => {
     if (!chunkRenderer) return;
+    await templateRasterSettled();
     chunkRenderer.update(x, z);
     const cx = Math.floor(x / CHUNK_SPAN);
     const cz = Math.floor(z / CHUNK_SPAN);
@@ -208,8 +245,35 @@ const boot = async () => {
   const povCamera = new THREE.PerspectiveCamera(62, 256 / 144, 0.1, 720);
 
   // ── generated things (diffed by id + modelUrl/scale) ──
-  const meshes = new Map<string, { mesh: THREE.Object3D; key: string }>();
+  const meshes = new Map<string, { mesh: THREE.Object3D; key: string; thing: GeneratedThing }>();
   let loading = 0;
+  // Where a thing is DRAWN. The game's contract in a chunked world is "rendered ground + verticalOffset",
+  // not the stored y — agents place things at y = 0, which is inside a hill or above the sea floor.
+  // Until the owning chunk is loaded (and in classic worlds) the stored position stands. Boats and
+  // aircraft keep their stored position there too: they ride the water or the air, not the sea floor.
+  const seatedPosition = (thing: GeneratedThing): Vec3 => {
+    const stored = { x: thing.position?.x ?? 0, y: thing.position?.y ?? 0, z: thing.position?.z ?? 0 };
+    let freeMoving = false;
+    try {
+      freeMoving = isFreeMovingVehicle(thing);
+    } catch {
+      /* a thing the classifier cannot read is treated as grounded */
+    }
+    if (freeMoving) return stored;
+    const ground = chunkRenderer?.sampleHeight(stored.x, stored.z);
+    return ground != null && Number.isFinite(ground)
+      ? positionAtGroundRelativeOffset(stored, ground, thing.verticalOffset)
+      : stored;
+  };
+  const seat = (mesh: THREE.Object3D, thing: GeneratedThing) => {
+    const at = seatedPosition(thing);
+    mesh.position.set(at.x, at.y, at.z);
+  };
+  /** Re-seat every thing — called once the chunks around a capture have loaded. */
+  const reseatThings = () => {
+    if (!chunkRenderer) return;
+    for (const entry of meshes.values()) seat(entry.mesh, entry.thing);
+  };
   const syncThings = (things: Array<Record<string, unknown>>) => {
     const wanted = new Set<string>();
     for (const raw of things) {
@@ -221,7 +285,8 @@ const boot = async () => {
       const existing = meshes.get(id);
       if (existing && existing.key === key) {
         // cheap transform refresh
-        existing.mesh.position.set(thing.position?.x ?? 0, thing.position?.y ?? 0, thing.position?.z ?? 0);
+        existing.thing = thing;
+        seat(existing.mesh, thing);
         existing.mesh.rotation.set(thing.rotationX ?? 0, thing.rotationY ?? 0, thing.rotationZ ?? 0);
         continue;
       }
@@ -230,27 +295,39 @@ const boot = async () => {
         meshes.delete(id);
       }
       if (!thing.modelUrl || loading > 5) {
-        // placeholder blob (also used while the GLB streams in)
-        const blob = new THREE.Mesh(
-          new THREE.IcosahedronGeometry(Math.max(0.4, (thing.scale ?? 1) * 0.6), 0),
-          new THREE.MeshStandardMaterial({ color: thing.color ?? 0x888888, roughness: 0.85 }),
-        );
-        blob.position.set(thing.position?.x ?? 0, (thing.position?.y ?? 0) + 0.5, thing.position?.z ?? 0);
-        scene.add(blob);
-        meshes.set(id, { mesh: blob, key });
+        // No model (or the loader is busy): the game's own procedural stand-in for this kind of thing,
+        // so an agent sees its model-less props exactly as players do. Plain blob if that builder balks.
+        let standIn: THREE.Object3D;
+        try {
+          standIn = createGeneratedMesh({
+            ...thing,
+            scale: Number.isFinite(thing.scale) ? thing.scale : 1,
+            color: Number.isFinite(thing.color) ? thing.color : 0x888888,
+            position: { x: thing.position?.x ?? 0, y: thing.position?.y ?? 0, z: thing.position?.z ?? 0 },
+          });
+        } catch {
+          standIn = new THREE.Mesh(
+            new THREE.IcosahedronGeometry(Math.max(0.4, (thing.scale ?? 1) * 0.6), 0),
+            new THREE.MeshStandardMaterial({ color: thing.color ?? 0x888888, roughness: 0.85 }),
+          );
+        }
+        seat(standIn, thing);
+        scene.add(standIn);
+        meshes.set(id, { mesh: standIn, key, thing });
         continue;
       }
       loading++;
       const placeholder = new THREE.Group();
       scene.add(placeholder);
-      meshes.set(id, { mesh: placeholder, key });
+      meshes.set(id, { mesh: placeholder, key, thing });
       void loadGeneratedModel(thing.modelUrl, thing)
         .then((model) => {
           const cur = meshes.get(id);
           if (!cur || cur.key !== key) return;
           scene.remove(cur.mesh);
+          seat(model, cur.thing);
           scene.add(model);
-          meshes.set(id, { mesh: model, key });
+          meshes.set(id, { mesh: model, key, thing: cur.thing });
         })
         .catch(() => undefined)
         .finally(() => {
@@ -370,6 +447,7 @@ const boot = async () => {
     // i.e. underground on a hill), and face the middle of the map — its origin is a corner.
     let standing = p.position;
     let focus = { x: 0, z: 0 };
+    if (!chunkRenderer) await templateRasterSettled();
     if (chunkRenderer) {
       await settleChunksAround(p.position.x, p.position.z);
       const ground = groundY(p.position.x, p.position.z, p.position.y);
@@ -378,6 +456,7 @@ const boot = async () => {
       if (bounds) focus = { x: (bounds.w * CHUNK_SPAN) / 2, z: (bounds.h * CHUNK_SPAN) / 2 };
       ocean.position.set(standing.x, SEA_LEVEL, standing.z); // the sea follows the eye; the disc is finite
       syncPresence(latestPresence); // re-seat markers now that the ground under them is loaded
+      reseatThings(); // …and the things, which the game draws on the ground, not at their stored y
     }
     const pose = agentViewCameraPose(standing, eyeScale, yawDegrees, pitchDegrees, focus);
     povCamera.position.set(pose.eye.x, pose.eye.y, pose.eye.z);
@@ -453,6 +532,8 @@ const boot = async () => {
     captureFor,
     captureForAngle,
     applySnapshot,
+    /** Diagnostic: rendered ground height at (x,z) — null where no chunk is loaded (or a classic world). */
+    groundAt: (x: number, z: number): number | null => chunkRenderer?.sampleHeight(x, z) ?? null,
   };
 };
 
