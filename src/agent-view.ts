@@ -282,8 +282,10 @@ const boot = async () => {
     if (Date.now() - lastPollAt > 500) await poll();
     const p = latestPresence.find((x) => x.visitorId === visitorId);
     if (!p?.position) return null;
-    w = Math.min(1024, Math.max(128, Math.round(w)));
-    h = Math.min(576, Math.max(72, Math.round(h)));
+    // Up to 720p: Hyades asks for 1280x720 when an agent `look`s through the server camera (it was
+    // capped at 1024x576, and look itself used 256x144 — too coarse to recognise objects).
+    w = Math.min(1280, Math.max(128, Math.round(w)));
+    h = Math.min(720, Math.max(72, Math.round(h)));
     povCamera.aspect = w / h;
     povCamera.updateProjectionMatrix();
     // Eye height follows the visitor's avatar scale (a giant's POV is at its head, not its knees).
