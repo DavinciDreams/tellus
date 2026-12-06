@@ -26,6 +26,7 @@ import {
 import { loadRuntimeConfig, runtimeConfig } from "./tellus-runtime-config";
 import type { GeneratedThing, Vec3 } from "./tellus-types";
 import { agentViewCameraPose } from "./agent-view-camera";
+import { agentViewBuildIsStale } from "./agent-view-build";
 import {
   parseLandShapeOverrides,
   parseWorldTemplateId,
@@ -53,6 +54,18 @@ const worldId = (params.get("world") || "main").trim();
 const isChunked = worldId.startsWith("chunked-");
 /** How long one capture may wait for the chunks around its agent (Hyades allows the call 25 s). */
 const CHUNK_SETTLE_MS = 8000;
+/**
+ * How often the page asks the server whether a newer build exists (see agent-view-build.ts). The page is
+ * reused for every capture and only closed after minutes of disuse, so without this a busy world keeps
+ * the build it was opened with across releases. `?buildCheckMs=` overrides it (tests), floor 2 s.
+ */
+const BUILD_CHECK_MS = (() => {
+  const requested = Number(params.get("buildCheckMs"));
+  return Number.isFinite(requested) && requested > 0 ? Math.max(2000, requested) : 60_000;
+})();
+/** At most one self-reload in this window, whatever the server says — a hard stop on reload loops. */
+const BUILD_RELOAD_COOLDOWN_MS = 5 * 60_000;
+const BUILD_RELOAD_KEY = "tellus.agentView.reloadedAt";
 /** Re-read the chunks around an agent this often, so sculpting and painting show up in later looks. */
 const CHUNK_REFRESH_MS = 30_000;
 
@@ -330,7 +343,7 @@ const boot = async () => {
   }, 500);
 
   // ── the capture API the browser-driver calls ──
-  const captureForAngle = async (
+  const renderCapture = async (
     visitorId: string,
     yawDegrees = 0,
     pitchDegrees = -8,
@@ -383,8 +396,54 @@ const boot = async () => {
     }
     return canvas.toDataURL("image/jpeg", 0.6);
   };
+  // Captures are counted so the stale-build reload below never pulls the page out from under one.
+  let capturesInFlight = 0;
+  const captureForAngle = async (
+    visitorId: string,
+    yawDegrees = 0,
+    pitchDegrees = -8,
+    w = 256,
+    h = 144,
+  ): Promise<string | null> => {
+    capturesInFlight++;
+    try {
+      return await renderCapture(visitorId, yawDegrees, pitchDegrees, w, h);
+    } finally {
+      capturesInFlight--;
+    }
+  };
   const captureFor = async (visitorId: string, w = 256, h = 144): Promise<string | null> =>
     captureForAngle(visitorId, 0, -8, w, h);
+
+  // ── stale-build self-reload ──
+  // The driver's caller treats a call that lands mid-reload as "session gone" and opens a fresh page,
+  // so the worst case is one slow capture.
+  const loadedEntry = document.querySelector('script[type="module"][src]')?.getAttribute("src") ?? null;
+  const reloadedRecently = (): boolean => {
+    try {
+      const at = Number(window.sessionStorage.getItem(BUILD_RELOAD_KEY));
+      return Number.isFinite(at) && at > 0 && Date.now() - at < BUILD_RELOAD_COOLDOWN_MS;
+    } catch {
+      return false;
+    }
+  };
+  const checkBuild = async () => {
+    if (!loadedEntry || capturesInFlight > 0 || reloadedRecently()) return;
+    try {
+      const res = await fetch(location.pathname, { cache: "no-store" });
+      if (!res.ok || !(res.headers.get("content-type") ?? "").includes("text/html")) return;
+      if (!agentViewBuildIsStale(loadedEntry, await res.text()) || capturesInFlight > 0) return;
+      try {
+        window.sessionStorage.setItem(BUILD_RELOAD_KEY, String(Date.now()));
+      } catch {
+        return; // cannot record the reload → cannot bound a loop → stay on this build
+      }
+      location.reload();
+    } catch {
+      /* server unreachable (mid-roll) — try again next tick */
+    }
+  };
+  setInterval(() => void checkBuild(), BUILD_CHECK_MS);
 
   (window as unknown as { agentView: object }).agentView = {
     get ready() {

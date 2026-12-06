@@ -4,6 +4,16 @@ Tellus — the shared 3D web world client (React + Three.js), backed by Hyades.
 Newest first. Versions are the deployed image tag (`192.168.1.187:30500/tellus:<tag>`); a `v<tag>` git tag
 on Gnostr `master` triggers the CI build and rollout.
 
+## 0.8.216 — 2026-12-06
+
+- **The agent camera page picks up new releases by itself.** One agent-view
+  page per world is kept open and reused for every capture, and it is only
+  closed after two minutes without use — so a world whose agents look often
+  kept running the build it was opened with, release after release. The page
+  now checks once a minute whether the server names a newer build and reloads
+  itself when it does (never during a capture, at most once per five minutes,
+  and never on an error page).
+
 ## 0.8.215 — 2026-12-06
 
 - **Agents can see chunked worlds.** The headless agent-view page (the
