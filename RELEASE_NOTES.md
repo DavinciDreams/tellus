@@ -4,6 +4,17 @@ Tellus — the shared 3D web world client (React + Three.js), backed by Hyades.
 Newest first. Versions are the deployed image tag (`192.168.1.187:30500/tellus:<tag>`); a `v<tag>` git tag
 on Gnostr `master` triggers the CI build and rollout.
 
+## 0.8.215 — 2026-12-06
+
+- **Agents can see chunked worlds.** The headless agent-view page (the
+  "server camera" behind an agent's `look` and visual evaluations) only drew
+  the classic single-island terrain, so in every `chunked-*` world it rendered
+  empty sky and the vision model described nothing. It now streams the
+  terrain chunks around the agent being photographed (the same chunk renderer
+  the game uses), stands the eye on the ground there, moves the sea with it,
+  and faces the middle of the map instead of its corner. Chunks around an
+  agent are re-read every 30 s so sculpting and painting show up.
+
 ## 0.8.214 — 2026-12-06
 
 - **Agent camera up to 720p.** The headless agent-view page now renders

@@ -1,17 +1,22 @@
 import * as THREE from "three";
 import {
+  CHUNK_SPAN,
   POND_RADIUS,
   SEA_LEVEL,
   OCEAN_RADIUS,
+  getChunkedWorldChunks,
   setWorldScale,
   worldScaleForId,
 } from "./tellus-constants";
 import {
   applyTellusTerrainState,
   applyWorldTerrainTemplate,
+  loadChunkedWorldBounds,
   pondWaterLevel,
   rebuildDistantIslandSpecs,
+  setChunkedHeightProvider,
 } from "./tellus-terrain";
+import { createChunkRenderer, type ChunkRenderer } from "./tellus-chunk-renderer";
 import { POND_CENTER } from "./tellus-constants";
 import {
   createFallbackOceanMaterial,
@@ -29,7 +34,10 @@ import {
 
 // ── Agent-view: the headless eye ─────────────────────────────────────────────────────────────────
 // A MINIMAL world renderer for the shared browser-driver container: terrain + placed things +
-// presence markers, fixed daylight, NO UI / React / P2P / vegetation / physics / day-night. It polls
+// presence markers, fixed daylight, NO UI / React / P2P / vegetation / physics / day-night.
+// Terrain is the single classic island mesh in legacy worlds and STREAMED CHUNKS in `chunked-*` worlds
+// (the same chunk renderer the game uses, loaded around whichever agent is being photographed) — a
+// chunked world rendered with only the classic mesh is empty sky, which is what agents saw before. It polls
 // the world's HTTP /state (no /live socket, so no ghost presence) and renders at ~2fps just to keep
 // assets warm. One page serves EVERY agent in the world:
 //
@@ -41,6 +49,12 @@ import {
 
 const params = new URLSearchParams(location.search);
 const worldId = (params.get("world") || "main").trim();
+// Same test the game uses (loadChunkedWorldBounds / main.tsx): only `chunked-*` ids stream chunks.
+const isChunked = worldId.startsWith("chunked-");
+/** How long one capture may wait for the chunks around its agent (Hyades allows the call 25 s). */
+const CHUNK_SETTLE_MS = 8000;
+/** Re-read the chunks around an agent this often, so sculpting and painting show up in later looks. */
+const CHUNK_REFRESH_MS = 30_000;
 
 interface StatePresence {
   visitorId?: string;
@@ -130,6 +144,47 @@ const boot = async () => {
   pond.position.set(POND_CENTER.x, pondWaterLevel(), POND_CENTER.z);
   scene.add(pond);
 
+  // ── chunked worlds: the streamed heightfield replaces the classic island ──
+  let chunkRenderer: ChunkRenderer | null = null;
+  if (isChunked) {
+    await loadChunkedWorldBounds().catch(() => undefined);
+    terrain.visible = false; // the classic island sits at the map's corner and is not this world
+    pond.visible = false;
+    chunkRenderer = createChunkRenderer(scene); // plain vertex-colour material; adds its own group
+    const streamed = chunkRenderer;
+    setChunkedHeightProvider((x, z) => streamed.sampleHeight(x, z));
+  }
+  /** Ground height under (x,z): the loaded chunk in a chunked world, else whatever the caller knows. */
+  const groundY = (x: number, z: number, fallback: number): number => {
+    const sampled = chunkRenderer?.sampleHeight(x, z);
+    return sampled != null && Number.isFinite(sampled) ? sampled : fallback;
+  };
+  /** Load (and periodically refresh) the chunks around a point, then wait for them to be built. */
+  const refreshedAt = new Map<string, number>();
+  const settleChunksAround = async (x: number, z: number): Promise<void> => {
+    if (!chunkRenderer) return;
+    chunkRenderer.update(x, z);
+    const cx = Math.floor(x / CHUNK_SPAN);
+    const cz = Math.floor(z / CHUNK_SPAN);
+    const centreKey = `${cx},${cz}`;
+    const now = Date.now();
+    const last = refreshedAt.get(centreKey);
+    if (last === undefined) {
+      refreshedAt.set(centreKey, now); // first visit: update() above is already fetching it fresh
+    } else if (now - last > CHUNK_REFRESH_MS) {
+      refreshedAt.set(centreKey, now);
+      for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) chunkRenderer.reloadChunk(cx + dx, cz + dz);
+    }
+    if (refreshedAt.size > 256) refreshedAt.clear();
+    const deadline = now + CHUNK_SETTLE_MS;
+    for (;;) {
+      chunkRenderer.flush(64, 250);
+      const s = chunkRenderer.stats();
+      if (s.pending === 0 || Date.now() > deadline) return;
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+  };
+
   const canvas = document.createElement("canvas");
   canvas.width = 64;
   canvas.height = 64;
@@ -212,7 +267,11 @@ const boot = async () => {
         scene.add(mesh);
         presenceMeshes.set(p.visitorId, mesh);
       }
-      mesh.position.set(p.position?.x ?? 0, (p.position?.y ?? 0) + 1.2, p.position?.z ?? 0);
+      const px = p.position?.x ?? 0;
+      const pz = p.position?.z ?? 0;
+      // Server-side agents often report y = 0; in a chunked world stand them on the loaded ground.
+      const py = p.position?.y ?? 0;
+      mesh.position.set(px, Math.max(py, groundY(px, pz, py)) + 1.2, pz);
     }
     for (const [id, mesh] of presenceMeshes) {
       if (!wanted.has(id)) {
@@ -262,6 +321,7 @@ const boot = async () => {
   warmCamera.lookAt(0, 0, 0);
   setInterval(() => {
     try {
+      chunkRenderer?.flush(8, 30);
       renderer.setSize(64, 64, false);
       renderer.render(scene, warmCamera);
     } catch {
@@ -293,7 +353,20 @@ const boot = async () => {
       typeof p.avatarScale === "number" && Number.isFinite(p.avatarScale) && p.avatarScale > 0
         ? Math.min(8, Math.max(0.1, p.avatarScale))
         : 1;
-    const pose = agentViewCameraPose(p.position, eyeScale, yawDegrees, pitchDegrees);
+    // Chunked world: bring in the terrain around THIS agent, stand the eye on it (presence y is often 0,
+    // i.e. underground on a hill), and face the middle of the map — its origin is a corner.
+    let standing = p.position;
+    let focus = { x: 0, z: 0 };
+    if (chunkRenderer) {
+      await settleChunksAround(p.position.x, p.position.z);
+      const ground = groundY(p.position.x, p.position.z, p.position.y);
+      standing = { x: p.position.x, y: Math.max(p.position.y, ground), z: p.position.z };
+      const bounds = getChunkedWorldChunks();
+      if (bounds) focus = { x: (bounds.w * CHUNK_SPAN) / 2, z: (bounds.h * CHUNK_SPAN) / 2 };
+      ocean.position.set(standing.x, SEA_LEVEL, standing.z); // the sea follows the eye; the disc is finite
+      syncPresence(latestPresence); // re-seat markers now that the ground under them is loaded
+    }
+    const pose = agentViewCameraPose(standing, eyeScale, yawDegrees, pitchDegrees, focus);
     povCamera.position.set(pose.eye.x, pose.eye.y, pose.eye.z);
     povCamera.lookAt(pose.target.x, pose.target.y, pose.target.z);
     canvas.width = w;
