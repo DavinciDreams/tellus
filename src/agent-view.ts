@@ -18,7 +18,14 @@ import {
   rebuildDistantIslandSpecs,
   setChunkedHeightProvider,
 } from "./tellus-terrain";
-import { createChunkRenderer, type ChunkRenderer } from "./tellus-chunk-renderer";
+import {
+  chunkBaseHeightAt,
+  chunkBaseKindAt,
+  createChunkRenderer,
+  type ChunkRenderer,
+} from "./tellus-chunk-renderer";
+import { encodeTerrainBaseBand, terrainBaseFingerprint } from "./agent-view-terrain-base";
+import { staticTerrainChunkUrl } from "./tellus-static-terrain";
 import { evoflowTerrainSourceFor, evoflowWaterModeFor } from "./tellus-evoflow-terrains";
 import { usesContinentalChunkedTerrain } from "./tellus-large-world-terrain";
 import { POND_CENTER } from "./tellus-constants";
@@ -136,6 +143,9 @@ const boot = async () => {
   applyWorldTerrainTemplate(template, runtimeConfig.landShape);
   setWorldScale(worldScaleForId(worldId));
   rebuildDistantIslandSpecs();
+
+  /** The entry script this page booted from — its build id (see agent-view-build.ts). */
+  const loadedEntry = document.querySelector('script[type="module"][src]')?.getAttribute("src") ?? null;
 
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0xa7c3ef);
@@ -497,7 +507,6 @@ const boot = async () => {
   // ── stale-build self-reload ──
   // The driver's caller treats a call that lands mid-reload as "session gone" and opens a fresh page,
   // so the worst case is one slow capture.
-  const loadedEntry = document.querySelector('script[type="module"][src]')?.getAttribute("src") ?? null;
   const reloadedRecently = (): boolean => {
     try {
       const at = Number(window.sessionStorage.getItem(BUILD_RELOAD_KEY));
@@ -524,6 +533,54 @@ const boot = async () => {
   };
   setInterval(() => void checkBuild(), BUILD_CHECK_MS);
 
+  // ── base-terrain export (see agent-view-terrain-base.ts) ──
+  // Only offset-mode chunked worlds have a base the server lacks: classic worlds have their own server
+  // port, and static-terrain worlds ship absolute heights the server never sees at all.
+  const terrainBaseSupported = (): boolean =>
+    isChunked && getChunkedWorldChunks() !== null && staticTerrainChunkUrl(0, 0) === null;
+  const terrainInfo = async () => {
+    await templateRasterSettled();
+    const chunks = getChunkedWorldChunks();
+    const supported = terrainBaseSupported();
+    return {
+      supported,
+      // false while a template's height raster is still downloading: the field would be the fallback
+      ready: supported && templateRasterReady,
+      chunks,
+      span: CHUNK_SPAN,
+      seaLevel: SEA_LEVEL,
+      /** Whether this world has a sea / lake surface at seaLevel (same rule as the ocean above). */
+      water: ocean.visible,
+      template,
+      fingerprint: terrainBaseFingerprint({
+        worldId,
+        template,
+        landShape: runtimeConfig.landShape ?? null,
+        scale: worldScaleForId(worldId),
+        chunks,
+        span: CHUNK_SPAN,
+        seaLevel: SEA_LEVEL,
+        water: ocean.visible,
+        build: loadedEntry,
+      }),
+    };
+  };
+  const terrainBase = async (samplesPerChunk = 16, rowStart = 0, rowCount = 64) => {
+    await templateRasterSettled();
+    const chunks = getChunkedWorldChunks();
+    if (!terrainBaseSupported() || !templateRasterReady || !chunks) return null;
+    return encodeTerrainBaseBand({
+      chunksW: chunks.w,
+      chunksH: chunks.h,
+      span: CHUNK_SPAN,
+      samplesPerChunk,
+      rowStart,
+      rowCount,
+      heightAt: chunkBaseHeightAt,
+      kindAt: chunkBaseKindAt,
+    });
+  };
+
   (window as unknown as { agentView: object }).agentView = {
     get ready() {
       return ready;
@@ -532,6 +589,8 @@ const boot = async () => {
     captureFor,
     captureForAngle,
     applySnapshot,
+    terrainInfo,
+    terrainBase,
     /** Diagnostic: rendered ground height at (x,z) — null where no chunk is loaded (or a classic world). */
     groundAt: (x: number, z: number): number | null => chunkRenderer?.sampleHeight(x, z) ?? null,
   };

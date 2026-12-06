@@ -61,6 +61,20 @@ function historicalTerrainOffset(wx: number, wz: number): number {
   );
 }
 
+/**
+ * The ground an offset-mode chunk is built on BEFORE any sculpting: the procedural / template base plus
+ * the historical stamps. Rendered height = this + the chunk's sculpt offset. (The agent-view page exports
+ * this field to Hyades, which only stores the offsets.)
+ */
+export function chunkBaseHeightAt(wx: number, wz: number): number {
+  return largeWorldBaseHeight(wx, wz) + historicalTerrainOffset(wx, wz);
+}
+
+/** The surface kind the renderer gives un-painted ground at (wx,wz) and height y. */
+export function chunkBaseKindAt(wx: number, wz: number, y: number): TerrainKind {
+  return largeWorldTerrainKind(wx, wz, y) ?? terrainKind(wx, wz, y);
+}
+
 function shouldApplyChunkPaint(_template: WorldTemplateId, kind: TerrainPaintKind | null): kind is TerrainPaintKind {
   // Explicit user paint stored in a chunk wins over the procedural biome. Otherwise strokes like
   // meadow/beach/dirt/rock can appear to do nothing when a non-Tellus template owns the base biome.

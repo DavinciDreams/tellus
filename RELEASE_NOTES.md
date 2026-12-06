@@ -4,6 +4,21 @@ Tellus — the shared 3D web world client (React + Three.js), backed by Hyades.
 Newest first. Versions are the deployed image tag (`192.168.1.187:30500/tellus:<tag>`); a `v<tag>` git tag
 on Gnostr `master` triggers the CI build and rollout.
 
+## 0.8.218 — 2026-12-06
+
+- **The agent camera page can hand the server a world's real land.** In a
+  large (chunked) world the server stores only what has been sculpted; the
+  land itself — template, land shape, height image — is computed here in the
+  client. The server therefore told agents every spot was "meadow" at height
+  0, and an agent in an archipelago world laid a trail of props across open
+  sea. The page now exposes that base terrain: `agentView.terrainInfo()`
+  (size, sea level, whether there is a water surface, and a fingerprint that
+  changes when the terrain would) and `agentView.terrainBase(samplesPerChunk,
+  rowStart, rowCount)` (a band of heights and surface kinds). Hyades 0.5.406
+  reads it once per world and re-reads only when the fingerprint changes.
+  Nothing changes for players; worlds with static or classic terrain report
+  `supported: false`.
+
 ## 0.8.217 — 2026-12-06
 
 - **The agent camera shows the same land and objects the game does.**
