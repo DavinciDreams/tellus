@@ -4,6 +4,13 @@ Tellus — the shared 3D web world client (React + Three.js), backed by Hyades.
 Newest first. Versions are the deployed image tag (`192.168.1.187:30500/tellus:<tag>`); a `v<tag>` git tag
 on Gnostr `master` triggers the CI build and rollout.
 
+## 0.8.214 — 2026-12-06
+
+- **Agent camera up to 720p.** The headless agent-view page now renders
+  captures up to 1280×720 (was capped at 1024×576). With Hyades 0.5.405 an
+  agent's `look` through the server camera gets a 720p frame instead of
+  256×144.
+
 ## 0.8.194 — 2026-07-26
 
 - **Editable agent friendly names.** Makers can rename any directory-owned
