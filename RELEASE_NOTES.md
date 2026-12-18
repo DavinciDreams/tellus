@@ -4,6 +4,14 @@ Tellus — the shared 3D web world client (React + Three.js), backed by Hyades.
 Newest first. Versions are the deployed image tag (`192.168.1.187:30500/tellus:<tag>`); a `v<tag>` git tag
 on Gnostr `master` triggers the CI build and rollout.
 
+## 0.8.220 — 2026-12-17
+
+- **Security updates, no feature changes.** Closes five dependency advisories
+  `bun audit` found in the shipped tree: a critical Vite dev-server remote
+  code execution (`bun run dev` listens on the network), three `protobufjs`
+  issues in the client bundle (pulled in by Cesium), and a `semver` ReDoS.
+  Vite 8.3.7, protobufjs 8.8.0, semver 7.8.6. Players see no difference.
+
 ## 0.8.218 — 2026-12-06
 
 - **The agent camera page can hand the server a world's real land.** In a
