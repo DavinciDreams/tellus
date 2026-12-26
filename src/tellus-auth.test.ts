@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { shouldAttachSessionHeader } from "./tellus-auth";
+import { sessionMatchesAccount, shouldAttachSessionHeader } from "./tellus-auth";
 import { runtimeConfig } from "./tellus-runtime-config";
 
 describe("Tellus auth fetch header routing", () => {
@@ -10,6 +10,24 @@ describe("Tellus auth fetch header routing", () => {
     runtimeConfig.worldApiBase = originalWorldApiBase;
     runtimeConfig.apiBase = originalApiBase;
     vi.unstubAllGlobals();
+  });
+
+  it("checks the token identity even before a cross-tab profile update arrives", () => {
+    const storage = new Map<string, string>();
+    vi.stubGlobal("window", { localStorage: {
+      getItem: (key: string) => storage.get(key) ?? null,
+      removeItem: (key: string) => storage.delete(key),
+    } });
+    expect(sessionMatchesAccount()).toBe(true);
+    expect(sessionMatchesAccount("first")).toBe(false);
+    storage.set("tellus.account", JSON.stringify({ accountId: "first" }));
+    storage.set("tellus.session", "tlu1.first.1.4102444800.synthetic");
+    expect(sessionMatchesAccount("first")).toBe(true);
+    storage.set("tellus.session", "tlu1.second.1.4102444800.synthetic");
+    expect(sessionMatchesAccount("first")).toBe(false);
+    expect(sessionMatchesAccount()).toBe(false);
+    storage.delete("tellus.session");
+    expect(sessionMatchesAccount("second")).toBe(false);
   });
 
   it("keeps public world reads header-free so they do not trigger CORS preflight", () => {

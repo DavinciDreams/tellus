@@ -85,11 +85,11 @@ export const runtimeConfig: TellusRuntimeConfig = {
   generationProvider:
     (import.meta.env.VITE_TELLUS_GENERATION_PROVIDER as
       | TellusRuntimeConfig["generationProvider"]
-      | undefined) ?? "instantmesh-gradio",
+      | undefined) ?? "pixal3d-gradio",
   playerGenerationProvider:
     (import.meta.env.VITE_TELLUS_PLAYER_GENERATION_PROVIDER as
       | RoleGenerationProvider
-      | undefined) ?? "instantmesh-gradio",
+      | undefined) ?? "pixal3d-gradio",
   agentGenerationProvider:
     (import.meta.env.VITE_TELLUS_AGENT_GENERATION_PROVIDER as
       | RoleGenerationProvider

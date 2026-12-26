@@ -12,6 +12,36 @@ import {
 import { pondPositionToUv } from "./tellus-pond-simulation";
 
 describe("interactive pond water", () => {
+  it("can reduce and restore reflections without hiding the water", () => {
+    for (const [surface, name, hz] of [
+      [createOceanSurface(false), "tellus-ocean-reflection", 20],
+      [createPondWater(), "tellus-pond-reflection", 10],
+    ] as const) {
+      const layer = surface.getObjectByName(name)!;
+      layer.userData.setReflectionRate(6);
+      expect(layer.userData.tellusReflectionState.minIntervalMs).toBeCloseTo(1000 / 6);
+      layer.userData.setReflectionRate(0);
+      expect(layer.visible).toBe(false);
+      expect(surface.visible).toBe(true);
+      layer.userData.setReflectionRate(20);
+      expect(layer.visible).toBe(true);
+      expect(layer.userData.tellusReflectionState.minIntervalMs).toBe(1000 / hz);
+      disposeObject(surface);
+    }
+  });
+
+  it("disconnects and restores the WebGPU reflection node", () => {
+    const ocean = createOceanSurface(true);
+    const material = ocean.material as THREE.Material & { backdropNode: unknown };
+    const target = material.userData.tellusReflectorTarget;
+    const initial = material.backdropNode;
+    target.userData.setReflectionRate(0);
+    expect(material.backdropNode).not.toBe(initial);
+    target.userData.setReflectionRate(6);
+    expect(material.backdropNode).toBe(initial);
+    disposeObject(ocean);
+  });
+
   it("builds a signed shoreline distance field once and wires it into water shading", () => {
     const shore = createWaterShoreDistanceField({
       centerX: 0,

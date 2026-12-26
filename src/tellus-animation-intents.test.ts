@@ -7,6 +7,13 @@ import {
 } from "./tellus-animation-intents";
 
 describe("tellus animation intents", () => {
+  it("does not keep walking when a stopped mount has no resting clip", () => {
+    const clips = [{ name: "Horse_Walk" }, { name: "Horse_Gallop" }];
+    const options = { actor: "mount" as const, requireMatch: true };
+    expect(selectAnimationClipByIntent(clips, "idle", options)).toBeUndefined();
+    expect(selectAnimationClipByIntent([...clips, { name: "Graze" }], "idle", options)?.name).toBe("Graze");
+  });
+
   it("normalizes common behavior aliases", () => {
     expect(normalizeAnimationIntent("gallop")).toBe("run");
     expect(normalizeAnimationIntent("Stand-Up")).toBe("stand");

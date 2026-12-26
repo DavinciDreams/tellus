@@ -478,6 +478,23 @@ describe("createChunkRenderer sampleHeight (walk the sculpted chunk height)", ()
     r.flush();
   };
 
+  it("grounds on the rendered triangles at a chunk boundary and ignores missing surfaces", async () => {
+    const offsets = new Array(CHUNK_VERTEX_COUNT * CHUNK_VERTEX_COUNT).fill(0);
+    offsets[CHUNK_VERTEX_COUNT + 1] = 16;
+    overrides.set("0,0", { sculptOffsets: offsets });
+    const r = createChunkRenderer(new THREE.Scene());
+    expect(r.walkHeight(0, 0)).toBeNull();
+    await loadRing(0, 0, r);
+    const step = CHUNK_SPAN / CHUNK_SEGMENTS;
+    const b = r.walkHeight(step, 0)!;
+    const c = r.walkHeight(0, step)!;
+    const d = r.walkHeight(step, step)!;
+    expect(r.walkHeight(0, 0)).not.toBeNull();
+    expect(r.walkHeight(step / 2, step / 2)).toBeCloseTo((b + c) / 2, 5);
+    expect(r.walkHeight(step * .75, step * .75)).toBeCloseTo((b + c + 2 * d) / 4, 5);
+    r.dispose();
+  });
+
   it("returns the sculpted offset at a known grid vertex of a loaded chunk (bilinear-exact)", async () => {
     const offsets = new Array(CHUNK_VERTEX_COUNT * CHUNK_VERTEX_COUNT).fill(0);
     const xi = 10;

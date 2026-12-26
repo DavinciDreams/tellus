@@ -1,4 +1,5 @@
 import type { createRoot } from "react-dom/client";
+import type { Graphics } from "./tellus-graphics";
 import type * as THREE from "three";
 import type { AssetAnimationMetadata } from "./tellus-animation-intents";
 import type { ProcPlantVegetationStats } from "./tellus-procplant-vegetation";
@@ -399,6 +400,7 @@ export interface TellusWorldApi {
       ownerUserId?: string;
       location?: GenerateRequest["location"];
       scale?: number;
+      pose?: import("./tellus-asset-sizing").Pose;
     },
   ): GeneratedThing;
   scatterProceduralAsset(archetypeId: string, count?: number): ProceduralAssetPlacement[];
@@ -410,6 +412,11 @@ export interface TellusWorldApi {
   rotateGenerated(id: string, radians: number, axis?: "x" | "y" | "z"): void;
   scaleGenerated(id: string, multiplier: number): void;
   resetGeneratedScale(id: string): void;
+  editGeneratedPose(id: string, pose: import("./tellus-asset-sizing").Pose): void;
+  inspectGenerated(id: string): {
+    thing: GeneratedThing;
+    measured: import("./tellus-asset-sizing").Size | null;
+  } | null;
   liftGenerated(id: string, amount: number): void;
   groundGenerated(id: string): void;
   deleteGenerated(id: string): void;
@@ -425,6 +432,7 @@ export interface TellusWorldApi {
   importGeneratedThings(things: WorldGeneratedThing[]): void;
   setSkyboxUrl(url: string): Promise<string | null>;
   setWaterSettings(settings: WaterSettings): void;
+  setGraphics(settings: Graphics): void;
   setGenerationProvider(provider: GenerationProvider): void;
   setPlayerGenerationProvider(provider: RoleGenerationProvider): void;
   setAgentGenerationProvider(provider: RoleGenerationProvider): void;

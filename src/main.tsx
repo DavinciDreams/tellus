@@ -183,6 +183,7 @@ import { terrainSculptOffsets, setTerrainStateDirty, setInitialWorldGeneratedThi
 import {
   groundRelativeOffset,
   groundRelativeOffsetFromSurface,
+  idleGroundChange,
   hasAuthoredGroundRelativeOffset,
   positionAtGroundRelativeOffset,
 } from "./tellus-grounding";
@@ -200,7 +201,7 @@ import {
 import type { RapierSolid, TellusRapierPhysics } from "./tellus-rapier-physics";
 import { generateInteriorRoom, normalizeInteriorBiomeMaterial, type InteriorBiomeMaterial } from "./tellus-building";
 import { planAutomaticBuildingInteriorDoor } from "./tellus-building-interiors";
-import { installSessionFetch, getSession, issueTellusLiveTicket, SESSION_HEADER } from "./tellus-auth";
+import { installSessionFetch, getSession, issueTellusLiveTicket, sessionMatchesAccount, SESSION_HEADER } from "./tellus-auth";
 import { AuthControls, PremiumUpsellChip, openTellusAccountPanel, useTellusAuth } from "./tellus-auth-ui";
 import { buildAgentFeed, type AgentChatLine, type AgentToolChip } from "./agent-chat-format";
 import { buildAgentMapLocation, resolveBlockableAgentMoveTarget } from "./tellus-agent-location";
@@ -254,6 +255,7 @@ import {
   type SocialPrincipalKind,
   type SocialPrincipalTarget,
 } from "./tellus-friends-client";
+import { addressedToVisitor, chatRoute, chatVisible, inConversation, markFetchedRead, mergeConversation, validChatTarget } from "./tellus-chat-policy";
 import {
   DirectMessagesApiError,
   directMessageDiagnostics,
@@ -272,6 +274,7 @@ import {
   type WorldThingRuntimeProfile,
 } from "./tellus-world-object-profile";
 import { assetRenderLodLevel } from "./tellus-asset-lod-policy";
+import { planWorldModelLoads } from "./tellus-world-model-queue";
 import {
   DAY_NIGHT_MODE_OPTIONS,
   LIGHTING_MOOD_OPTIONS,
@@ -295,6 +298,9 @@ import {
 } from "./tellus-world-options";
 import { validatedLegacyWorldCleanupIds } from "./tellus-world-cleanup";
 import { AssetTile, AvatarTile } from "./tellus-picker-tiles";
+import { AssetInspector, catalogThing } from "./tellus-asset-inspector";
+import type { Pose, Size } from "./tellus-asset-sizing";
+import "./tellus-asset-inspector.css";
 import { FirstRunCoach } from "./onboarding/FirstRunCoach";
 import { useDialogs, CommandPalette, Dock } from "./design-system";
 import type { CommandItem, DockItem } from "./design-system";
@@ -308,6 +314,8 @@ import {
   type AnimationIntent,
 } from "./tellus-animation-intents";
 import "./styles.css";
+import { GraphicsControls } from "./GraphicsControls";
+import { loadGraphics } from "./tellus-graphics";
 
 // Attach X-Tellus-Session to every Hyades API call (agent endpoints, world meta PATCH, state, pay)
 // before ANY fetch fires — the /live WebSocket keeps the soft ?userId= identity instead.
@@ -786,6 +794,7 @@ function createTellusWorld(
   };
   type GeneratedMotionMode = AnimationIntent;
   type GeneratedClipOptions = {
+    stationaryMount?: boolean;
     ignoreExplicit?: boolean;
     movementHints?: string[];
     preferSit?: boolean;
@@ -881,14 +890,12 @@ function createTellusWorld(
       },
       visibleMeshes,
       queue: {
-        pending: worldModelLoadQueue.length,
-        queuedUnique: queuedWorldModelLoads.size,
+        pending: worldModelLoadEnqueuedAt.size,
+        queuedUnique: worldModelLoadEnqueuedAt.size,
         active: activeWorldModelLoads,
         maxActive: generatedModelLoadConcurrency(),
         pumpDelayMs: WORLD_MODEL_LOAD_PUMP_DELAY_MS,
-        pausedForMotion:
-          hasMovementKeyHeld() ||
-          performance.now() - lastWorldModelLoadMotionAt < WORLD_MODEL_LOAD_MOTION_GRACE_MS,
+        pausedForMotion,
       },
       loads: {
         enqueued: generatedModelLoadStats.enqueued,
@@ -1510,7 +1517,12 @@ function createTellusWorld(
       return false;
     }
   };
-  const lowGpuPixelRatioCap = () => (lowGpuDebug() ? 0.75 : 1.5);
+  let graphics = loadGraphics();
+  const applyReflectionRate = () => {
+    for (const surface of [ocean, pondWater]) {
+      surface.traverse((child) => child.userData.setReflectionRate?.(graphics.reflections));
+    }
+  };
   const renderEveryDebug = () => {
     try {
       const value = Number(window.localStorage.getItem("tellus.renderEvery"));
@@ -1535,7 +1547,7 @@ function createTellusWorld(
   };
   const applyLowGpuDebugMode = () => {
     if (!renderer) return;
-    let pixelRatioCap = lowGpuPixelRatioCap();
+    let pixelRatioCap: number = lowGpuDebug() ? 0.75 : graphics.pixelRatio;
     if (!lowGpuDebug()) {
       try {
         const configured = Number(window.localStorage.getItem("tellus.pixelRatioCap"));
@@ -1546,8 +1558,11 @@ function createTellusWorld(
         // Keep the default cap when storage is unavailable.
       }
     }
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, pixelRatioCap));
-    renderer.shadowMap.enabled = !lowGpuDebug();
+    const ratio = Math.min(window.devicePixelRatio, pixelRatioCap);
+    if (renderer.getPixelRatio() !== ratio) renderer.setPixelRatio(ratio);
+    renderer.shadowMap.enabled = sun.castShadow = graphics.shadows && !lowGpuDebug();
+    procplants.setVisible(graphics.plants && !interiorObject);
+    applyReflectionRate();
     // Force a shadow refresh next render whenever this runs (e.g. toggling low-GPU mode back on).
     shadowUpdates.invalidate();
   };
@@ -1740,10 +1755,10 @@ function createTellusWorld(
         densityMultiplier: procPlantDensityPreference,
         isExcluded: terrainVegetationExcluded,
         viewMode: () => cameraMode,
-        fullDetailLod: activeWorldTemplate === "tellus",
+        fullDetailLod: () => activeWorldTemplate === "tellus" && graphics.distantDetail,
         shouldPauseBuild: hasMovementKeyHeld,
         shadowProxyBudget: () => {
-          if (lowGpuDebug()) return 0;
+          if (!graphics.shadows || lowGpuDebug()) return 0;
           if (runtimeConfig.dayNightMode === "cycle") return 96;
           return cameraMode === "third" ? 128 : 96;
         },
@@ -1753,7 +1768,7 @@ function createTellusWorld(
           else shadowCasterFocus.set(visitorPosition.x, visitorPosition.y, visitorPosition.z);
           shadowUpdates.invalidate();
         },
-        windStrength: () => lowGpuDebug() ? 0 : 1,
+        windStrength: () => !graphics.wind || lowGpuDebug() ? 0 : 1,
         shouldDeferBuild: () => {
           const terrainStats = chunkRenderer?.stats();
           const terrainReady = !isChunked || Boolean(
@@ -1832,8 +1847,7 @@ function createTellusWorld(
     if (!terrainOnlyDebug() || terrainOnlyLayersDisposed) return;
     vegetation.dispose();
     procplants.dispose();
-    worldModelLoadQueue.length = 0;
-    queuedWorldModelLoads.clear();
+    worldModelLoadEnqueuedAt.clear();
     terrainOnlyLayersDisposed = true;
   };
   window.__tellusSetTerrainOnly = (enabled = true) => {
@@ -1951,7 +1965,7 @@ function createTellusWorld(
     })();
     if (savedRadius !== null) chunkRenderer.setLoadRadius(savedRadius);
     // Walk the sculpted chunk heightfield where chunks are loaded (flat base elsewhere).
-    setChunkedHeightProvider((x, z) => chunkRenderer!.sampleHeight(x, z));
+    setChunkedHeightProvider((x, z) => chunkRenderer!.walkHeight(x, z));
   }
   const pondWater = createPondWater({
     center: waterFeatureCenter,
@@ -2560,7 +2574,7 @@ function createTellusWorld(
     interiorSceneUrl = null;
     rapierPhysics?.clearStatics();
     chunkRenderer?.setVisible(true);
-    procplants.setVisible(true);
+    procplants.setVisible(graphics.plants);
     ocean.visible = showsWorldWaterSurface;
     archipelago.visible = !isContinentalChunkedWorld;
     terrain.visible = !isChunked;
@@ -3940,7 +3954,9 @@ function createTellusWorld(
           Math.round(thing.position.x * 2),
           Math.round(thing.position.y * 2),
           Math.round(thing.position.z * 2),
-          Math.round((thing.rotationY ?? 0) * 20),
+          thing.id === s.selectedThingId
+            ? [thing.scale, thing.rotationX ?? 0, thing.rotationY, thing.rotationZ ?? 0].join(",")
+            : Math.round((thing.rotationY ?? 0) * 20),
           thing.petOwnerId ?? "",
         ].join(":"),
       )
@@ -3954,6 +3970,7 @@ function createTellusWorld(
       s.sailingThingId ?? "",
       s.logs.length,
       s.worldChat.length,
+      s.worldChat[s.worldChat.length - 1]?.id ?? "",
       s.remoteVisitors.length,
       s.portals?.length ?? 0,
       s.portalSwitch
@@ -4011,7 +4028,7 @@ function createTellusWorld(
 
   const addWorldChatMessage = (message: WorldChatMessage): WorldChatMessage | null => {
     const text = message.text.trim().slice(0, 800);
-    if (!text || seenWorldChatIds.has(message.id)) return null;
+    if (!text || seenWorldChatIds.has(message.id) || !addressedToVisitor(message, visitorId)) return null;
     const normalizedChannel =
       message.channel === "nearby" ? "nearby" : message.channel === "dm" ? "dm" : "world";
     const normalized: WorldChatMessage = {
@@ -4033,14 +4050,9 @@ function createTellusWorld(
     for (const message of messages) addWorldChatMessage(message);
   };
 
-  const nearbyWorldChat = (radius = 36, channel?: WorldChatChannel): WorldChatMessage[] =>
+  const nearbyWorldChat = (radius = 36, channel?: WorldChatChannel, counterpart?: string): WorldChatMessage[] =>
     worldChat
-      .filter((message) => {
-        if (channel && message.channel !== channel) return false;
-        if (message.channel !== "nearby") return true;
-        if (!message.position) return true;
-        return distance2D(visitorPosition, message.position) <= radius;
-      })
+      .filter((message) => chatVisible(message, visitorId, visitorPosition, channel, counterpart, radius))
       .slice(-40);
 
   const sendWorldChat = (
@@ -4052,9 +4064,8 @@ function createTellusWorld(
   ): WorldChatMessage | null => {
     const trimmed = text.trim().slice(0, 800);
     if (!trimmed) return null;
-    const normalizedChannel =
-      channel === "nearby" ? "nearby" : channel === "dm" ? "dm" : "world";
-    if (normalizedChannel === "dm" && !recipientId?.trim()) return null;
+    const normalizedChannel = chatRoute(channel, recipientId, recipientName);
+    if (!normalizedChannel) return null;
     const normalizedRecipientId = normalizedChannel === "dm" ? recipientId?.trim() : undefined;
     const message: WorldChatMessage = {
       id: makeId("chat"),
@@ -4174,6 +4185,9 @@ function createTellusWorld(
   const setWaterSettings = (settings: WaterSettings) => {
     runtimeConfig.waterSettings = parseWaterSettings(settings, runtimeConfig.waterSettings);
     const previousOceanMaterial = ocean.material;
+    if (!Array.isArray(previousOceanMaterial) && previousOceanMaterial.userData.tellusReflectorTarget) {
+      ocean.remove(previousOceanMaterial.userData.tellusReflectorTarget);
+    }
     ocean.material = useWebGPU
       ? createBackdropWaterMaterial(runtimeConfig.waterSettings)
       : createFallbackOceanMaterial(
@@ -4181,6 +4195,7 @@ function createTellusWorld(
           ocean.userData.tellusShoreDistanceField as WaterShoreDistanceField | undefined,
         );
     configureCalmLakeBase(ocean.material);
+    if (ocean.material.userData.tellusReflectorTarget) ocean.add(ocean.material.userData.tellusReflectorTarget);
     disposeMaterial(previousOceanMaterial);
 
     const rebuiltPond = createPondWater({
@@ -4205,6 +4220,7 @@ function createTellusWorld(
       pondWater.add(child);
     }
     pondWater.userData = { ...rebuiltPond.userData };
+    applyReflectionRate();
     updatePondSurfacePosition();
   };
 
@@ -5808,12 +5824,15 @@ function createTellusWorld(
         : (mode === "walk" || mode === "run") && vehicle === "water"
           ? "swim"
           : mode;
+    const matched = selectAnimationClipByIntent(clips, effectiveMode, {
+      actor: animationActorKindForThing(thing, vehicle),
+      metadataForClip: (clip) => metadataForGeneratedClip(thing, clip.name),
+      reject: rejectGeneratedClip,
+      requireMatch: options.stationaryMount,
+    });
+    if (options.stationaryMount) return matched;
     return (
-      selectAnimationClipByIntent(clips, effectiveMode, {
-        actor: animationActorKindForThing(thing, vehicle),
-        metadataForClip: (clip) => metadataForGeneratedClip(thing, clip.name),
-        reject: rejectGeneratedClip,
-      }) ??
+      matched ??
       (mode === "walk" ? findAny(["walk", "trot", "crawl", "creep", "slither"]) : undefined) ??
       (mode === "run" ? findAny(["run", "gallop", "canter", "dash"]) : undefined) ??
       findAny(["idle"]) ??
@@ -5912,7 +5931,10 @@ function createTellusWorld(
     if (mountedAnimationThingId === thing.id && mountedAnimationMode === mode) return;
     const model = generatedMeshes.get(thing.id);
     if (!model || model.userData.loadedModelUrl !== thing.modelUrl) return;
-    playGeneratedClip(thing.id, model, mode, vehicleMode(thing), { ignoreExplicit: true });
+    const playing = playGeneratedClip(thing.id, model, mode, vehicleMode(thing), {
+      ignoreExplicit: true, stationaryMount: !moving,
+    });
+    if (!moving && !playing && generatedAnimationMixers.has(thing.id)) stopGeneratedAnimation(thing.id);
     mountedAnimationThingId = thing.id;
     mountedAnimationMode = mode;
   };
@@ -6664,9 +6686,9 @@ function createTellusWorld(
   const WORLD_MODEL_LOAD_PUMP_DELAY_MS = 120;
   const WORLD_MODEL_LOAD_MOTION_GRACE_MS = 800;
   let activeWorldModelLoads = 0;
-  const worldModelLoadQueue: string[] = [];
-  const queuedWorldModelLoads = new Set<string>();
+  const loadingWorldModels = new Map<string, string>();
   const worldModelLoadEnqueuedAt = new Map<string, number>();
+  let pausedForMotion = false;
   let worldModelLoadPumpScheduled = false;
   let lastWorldModelLoadMotionAt = Number.NEGATIVE_INFINITY;
   const generatedModelLoadStats = {
@@ -6842,28 +6864,6 @@ function createTellusWorld(
     transientModelRetryTimers.set(thingId, timer);
   };
 
-  const sortWorldModelLoadQueue = () => {
-    const loadScore = (id: string) => {
-      const thing = thingById(id);
-      if (!thing) return Number.POSITIVE_INFINITY;
-      const dx = thing.position.x - visitorPosition.x;
-      const dz = thing.position.z - visitorPosition.z;
-      const distance = Math.hypot(dx, dz);
-      if (distance <= 0.001) return 0;
-      const forwardX = Math.sin(yaw);
-      const forwardZ = Math.cos(yaw);
-      const facing = (dx * forwardX + dz * forwardZ) / distance;
-      const behindPenalty = facing < -0.2 ? 18 : 0;
-      const sidePenalty = facing < 0.25 ? 8 : 0;
-      return distance + behindPenalty + sidePenalty;
-    };
-    worldModelLoadQueue.sort((a, b) => {
-      if (selectedThingId === a) return -1;
-      if (selectedThingId === b) return 1;
-      return loadScore(a) - loadScore(b);
-    });
-  };
-
   const scheduleWorldModelLoadPump = () => {
     if (worldModelLoadPumpScheduled || destroyed) return;
     worldModelLoadPumpScheduled = true;
@@ -6875,21 +6875,18 @@ function createTellusWorld(
 
   const pumpWorldModelLoadQueue = () => {
     if (destroyed) return;
-    if (
-      worldModelLoadQueue.length > 0 &&
-      activeWorldModelLoads === 0 &&
-      (hasMovementKeyHeld() ||
-        performance.now() - lastWorldModelLoadMotionAt < WORLD_MODEL_LOAD_MOTION_GRACE_MS)
-    ) {
-      scheduleWorldModelLoadPump();
-      return;
-    }
-    const maxWorldModelLoads = generatedModelLoadConcurrency();
-    while (activeWorldModelLoads < maxWorldModelLoads && worldModelLoadQueue.length > 0) {
-      sortWorldModelLoadQueue();
-      const id = worldModelLoadQueue.shift();
-      if (!id) return;
-      queuedWorldModelLoads.delete(id);
+    pausedForMotion = false;
+    if (worldModelLoadEnqueuedAt.size === 0) return;
+    const now = performance.now();
+    const moving = hasMovementKeyHeld() || now - lastWorldModelLoadMotionAt < WORLD_MODEL_LOAD_MOTION_GRACE_MS;
+    const maxWorldModelLoads = moving ? 1 : generatedModelLoadConcurrency();
+    if (activeWorldModelLoads >= maxWorldModelLoads) return; // completion wakes the pump
+    const plan = planWorldModelLoads(worldModelLoadEnqueuedAt, (id) => {
+      const thing = thingById(id);
+      return thing && { position: thing.position, mount: isMountThing(thing) };
+    }, visitorPosition, yaw, selectedThingId, now, moving);
+    for (const id of plan) {
+      if (activeWorldModelLoads >= maxWorldModelLoads) break;
       const enqueuedAt = worldModelLoadEnqueuedAt.get(id);
       worldModelLoadEnqueuedAt.delete(id);
       const thing = thingById(id);
@@ -6910,6 +6907,7 @@ function createTellusWorld(
       }
       const currentMesh = generatedMeshes.get(thing.id);
       if (currentMesh?.userData.loadedModelUrl === modelUrl) continue;
+      loadingWorldModels.set(id, modelUrl);
       activeWorldModelLoads++;
       const loadStartedAt = performance.now();
       const queueWaitMs =
@@ -6994,9 +6992,14 @@ function createTellusWorld(
           publish();
         })
         .finally(() => {
+          if (loadingWorldModels.get(id) === modelUrl) loadingWorldModels.delete(id);
           activeWorldModelLoads--;
           scheduleWorldModelLoadPump();
         });
+    }
+    if (worldModelLoadEnqueuedAt.size && activeWorldModelLoads === 0) {
+      pausedForMotion = moving;
+      scheduleWorldModelLoadPump();
     }
   };
 
@@ -7004,7 +7007,6 @@ function createTellusWorld(
     if (terrainOnlyDebug()) return;
     if (staticTerrainSuppressesGeneratedVegetation(thing)) {
       removeGeneratedMeshOnly(thing.id);
-      queuedWorldModelLoads.delete(thing.id);
       worldModelLoadEnqueuedAt.delete(thing.id);
       return;
     }
@@ -7013,11 +7015,18 @@ function createTellusWorld(
     if (currentMesh?.userData.loadedModelUrl === thing.modelUrl) {
       return;
     }
-    if (queuedWorldModelLoads.has(thing.id)) return;
-    queuedWorldModelLoads.add(thing.id);
+    // Transform echoes can arrive during download or retry backoff. A replacement
+    // URL for the same id must still be admitted immediately.
+    if (worldModelLoadEnqueuedAt.has(thing.id) || loadingWorldModels.get(thing.id) === thing.modelUrl) return;
+    const retryTimer = transientModelRetryTimers.get(thing.id);
+    if (retryTimer !== undefined) {
+      if (currentMesh?.userData.transientLoadFailedFor === thing.modelUrl) return;
+      window.clearTimeout(retryTimer);
+      transientModelRetryTimers.delete(thing.id);
+      transientModelLoadFailures.delete(thing.id);
+    }
     worldModelLoadEnqueuedAt.set(thing.id, performance.now());
     generatedModelLoadStats.enqueued += 1;
-    worldModelLoadQueue.push(thing.id);
     scheduleWorldModelLoadPump();
   };
 
@@ -7944,6 +7953,17 @@ function createTellusWorld(
     setGeneratedScale(thing, 1);
   };
 
+  const editGeneratedPose = (id: string, pose: Pose) => {
+    const thing = thingById(id);
+    if (!thing) return;
+    const mesh = generatedMeshes.get(id);
+    thing.rotationX = pose.rotationX;
+    thing.rotationY = pose.rotationY;
+    thing.rotationZ = pose.rotationZ;
+    if (mesh) applyThingRotation(mesh, thing);
+    setGeneratedScale(thing, pose.scale);
+  };
+
   const liftGenerated = (id: string, amount: number) => {
     const thing = thingById(id);
     if (!thing) return;
@@ -8633,6 +8653,7 @@ function createTellusWorld(
       ownerUserId?: string;
       location?: GenerateRequest["location"];
       scale?: number;
+      pose?: Pose;
     } = {},
   ): GeneratedThing => {
     const prompt = model.description?.trim() || model.name;
@@ -8695,8 +8716,10 @@ function createTellusWorld(
       creatorId,
       ownerUserId: opts.ownerUserId ?? (creatorId === "visitor" ? userId : undefined),
       position,
-      rotationY: 0,
-      scale: opts.scale ?? defaultScaleForRealisticKind(kind, prompt),
+      rotationX: opts.pose?.rotationX,
+      rotationY: opts.pose?.rotationY ?? 0,
+      rotationZ: opts.pose?.rotationZ,
+      scale: opts.pose?.scale ?? opts.scale ?? defaultScaleForRealisticKind(kind, prompt),
       color: kindColor(kind, prompt),
       verticalOffset: 0,
       assetStoreModelId,
@@ -9443,7 +9466,10 @@ function createTellusWorld(
         boat.position = { x: horiz.x, y: clamp(y, floor, MAX_ALTITUDE), z: horiz.z };
         captureGroundRelativeOffsetFromPosition(boat);
       } else {
-        if (!hasInput) return;
+        if (!hasInput) {
+          updateMountedAnimation(boat, false);
+          return;
+        }
         boat.position = movedVehiclePositionForCurrentWorld(
           boat,
           boat.position.x + movement.x,
@@ -10528,6 +10554,12 @@ function createTellusWorld(
         movingOnFoot ? (terrainOnlyActive ? 2 : 3) : 6,
       );
       const changedTerrainRegions = chunkRenderer.consumeChangedRegions();
+      if (changedTerrainRegions.length) {
+        for (const peer of remoteVisitorMeshes.values()) {
+          const y = chunkRenderer.walkHeight(peer.position.x, peer.position.z);
+          if (y !== null) peer.position.y = y;
+        }
+      }
       procplantTerrainInvalidations.add(changedTerrainRegions, now);
       // When the active chunk set changes (chunks streamed in/out), defer placed-asset grounding until
       // movement is idle. Treating streaming like a terrain edit used to invalidate all vegetation and
@@ -10635,7 +10667,7 @@ function createTellusWorld(
         groundedForMs: settledMs,
         spawnTerrainReady,
         avatarReady: !localAvatarPending,
-        procplantsEnabled,
+        procplantsEnabled: procplantsEnabled && graphics.plants,
         vegetation: plantStats,
       })) {
         window.clearTimeout(loadingOverlaySafetyTimer);
@@ -10668,17 +10700,18 @@ function createTellusWorld(
         }
       }
     }
-    // Anti-burial: if the live ground has risen above the player — terrain/chunks streamed in after a
-    // teleport, or an EvoFlow raster lifted the surface — snap the avatar up so they never stand inside
-    // the land (the symptom that used to need a manual jump). Only ever pushes UP; downward transitions
-    // (ledges, falls) stay owned by the movement update. Skipped while flying, mid-jump/fall, or riding.
-    // Also skipped in interiors: the flat groundedPosition (y=0) would yank a player off a mezzanine
-    // or staircase back to the ground floor — interior vertical placement is owned by movePlayer3D.
-    const inInterior = Boolean(interiorObject) && Boolean(rapierPhysics?.hasStatics());
-    if (!flying && !playerAirborne && !sailingThingId && !inInterior) {
-      const grounded = groundedPosition(visitorPosition.x, visitorPosition.z, visitorPosition);
-      if (grounded.y > visitorPosition.y + 0.05) {
-        visitorPosition = grounded;
+    // Don't treat a missing chunk's flat fallback as a real floor. Preserve flight, jump,
+    // mounts and interior floors. Classic islands retain their upward-only correction.
+    if (!flying && !playerAirborne && !sailingThingId && !interiorObject) {
+      const { x, y, z } = visitorPosition;
+      const floor = isChunked ? chunkRenderer?.walkHeight(x, z) ?? null
+        : groundedPosition(x, z, visitorPosition).y;
+      const change = idleGroundChange(y, floor);
+      if (change === "fall" && isChunked) {
+        playerAirborne = true;
+        playerVy = 0;
+      } else if (floor !== null && (change === "rise" || (isChunked && change === "settle"))) {
+        visitorPosition = { x, y: floor, z };
         sendPresenceUpdate();
       }
     }
@@ -10712,7 +10745,7 @@ function createTellusWorld(
         perfDiagnostics.phases.vegetationMs,
       );
       phaseStartedAt = performance.now();
-      procplants.update(visitorPosition.x, visitorPosition.z, visitorPosition.y, fpsValue, now);
+      if (graphics.plants) procplants.update(visitorPosition.x, visitorPosition.z, visitorPosition.y, fpsValue, now);
       perfDiagnostics.phases.procplantsMs = performance.now() - phaseStartedAt;
       perfDiagnostics.phases.maxProcplantsMs = Math.max(
         perfDiagnostics.phases.maxProcplantsMs,
@@ -10741,6 +10774,9 @@ function createTellusWorld(
         // movement. A slow reconciliation refresh picks up newly streamed casters.
         const shadowDecision = shadowUpdates.next({
           enabled: renderer.shadowMap.enabled,
+          mountId: sailingThingId,
+          mountMoving: mountedAnimationThingId === sailingThingId &&
+            (mountedAnimationMode === "walk" || mountedAnimationMode === "run"),
           mode: runtimeConfig.dayNightMode,
           phase: currentLightingPhase,
           nowMs: now,
@@ -10750,7 +10786,7 @@ function createTellusWorld(
           shadowCameraFit = fitDirectionalShadowCamera(
             sun,
             sunOffset,
-            canopyShadowCasterBounds,
+            graphics.plants && !interiorObject ? canopyShadowCasterBounds : null,
             shadowFallbackFocus,
           );
           sun.shadow.needsUpdate = true;
@@ -11844,23 +11880,14 @@ function createTellusWorld(
       ];
     },
     getChat(opts: { radius?: number; channel?: WorldChatChannel; recipientId?: string } = {}) {
-      const messages = nearbyWorldChat(
-        typeof opts.radius === "number" ? opts.radius : 36,
-        opts.channel === "nearby" || opts.channel === "world" || opts.channel === "dm" ? opts.channel : undefined,
-      );
       const recipientId = typeof opts.recipientId === "string" ? opts.recipientId.trim() : "";
-      const filtered = recipientId
-        ? messages.filter(
-            (message) =>
-              message.channel === "dm" &&
-              (message.recipientId === recipientId || message.visitorId === recipientId),
-          )
-        : messages;
-      return filtered.map(enrichedWorldChatMessage);
+      const channel = opts.channel ?? (recipientId ? "dm" : undefined);
+      if (recipientId && channel !== "dm") return [];
+      return nearbyWorldChat(opts.radius, channel, recipientId).map(enrichedWorldChatMessage);
     },
     sayChat(text: string, opts: { channel?: WorldChatChannel; recipientId?: string; recipientName?: string } = {}) {
-      const channel =
-        opts.channel === "nearby" ? "nearby" : opts.channel === "dm" ? "dm" : "world";
+      const channel = chatRoute(opts.channel, opts.recipientId, opts.recipientName);
+      if (!channel) return { ok: false, error: "Choose world, nearby, or dm with a recipientId." };
       const message = sendWorldChat(
         text,
         channel,
@@ -12142,7 +12169,8 @@ function createTellusWorld(
         }
         case "sayChat": {
           const text = typeof a.text === "string" ? a.text : typeof a.message === "string" ? a.message : "";
-          const channel = a.channel === "nearby" ? "nearby" : a.channel === "dm" ? "dm" : "world";
+          const channel = chatRoute(a.channel, a.recipientId, a.recipientName);
+          if (!channel) return { ok: false, error: "Choose world, nearby, or dm with a recipientId." };
           const recipientId = typeof a.recipientId === "string" ? a.recipientId : undefined;
           const recipientName = typeof a.recipientName === "string" ? a.recipientName : undefined;
           const message = sendWorldChat(text, channel, recipientId, recipientName, displayNameForVisitor(visitorId));
@@ -12668,6 +12696,18 @@ function createTellusWorld(
     rotateGenerated,
     scaleGenerated,
     resetGeneratedScale,
+    editGeneratedPose,
+    // Opening the inspector can precede the next throttled HUD snapshot.
+    // Read the pose and fitted dimensions from the same live selection.
+    inspectGenerated: (id: string) => {
+      const thing = thingById(id);
+      if (!thing || id !== selectedThingId) return null;
+      const mesh = generatedMeshes.get(id);
+      return {
+        thing: { ...thing, position: { ...thing.position } },
+        measured: mesh ? fittedModelDimensions(mesh) : null,
+      };
+    },
     liftGenerated,
     groundGenerated,
     deleteGenerated,
@@ -12683,6 +12723,10 @@ function createTellusWorld(
     importGeneratedThings,
     setSkyboxUrl,
     setWaterSettings,
+    setGraphics: (next) => {
+      graphics = next;
+      applyLowGpuDebugMode();
+    },
     setGenerationProvider,
     setPlayerGenerationProvider,
     setAgentGenerationProvider,
@@ -13225,14 +13269,14 @@ function App(): React.ReactElement {
   // server-gated; the world list carries can_delete for owners/admins.
   const account = useTellusAuth();
   const isAdmin = (account?.role ?? "").toLowerCase() === "admin";
-  const [worldChatInput, setWorldChatInput] = useState("");
-  const [worldChatChannel, setWorldChatChannel] = useState<WorldChatChannel>("world");
-  // Whether the world-chat panel is open. Declared here (early) because the Agent tab now lives
-  // inside it and agentPanelOpen is derived from it below.
   const [worldChatOpen, setWorldChatOpen] = useState(false);
-  // Active chat-panel tab. The three real channels mirror worldChatChannel; "agent" is a UI-only
-  // tab that folds the embodied-agent chat into the same panel (no center-screen floating aside).
+  // The selected tab is the only source of truth for the audience.
   const [chatTab, setChatTab] = useState<WorldChatChannel | "agent">("world");
+  const worldChatChannel = chatTab === "agent" ? null : chatTab;
+  const [worldChatInput, setWorldChatInput] = useState("");
+  const chatLogRef = useRef<HTMLDivElement>(null);
+  const followChat = useRef(true);
+  const pendingChatSend = useRef<symbol | null>(null);
   const [worldChatDmTarget, setWorldChatDmTarget] = useState<{
     visitorId: string;
     name: string;
@@ -13866,6 +13910,7 @@ function App(): React.ReactElement {
   }, []);
 
   const sendAgentMessage = useCallback(async (rawText: string): Promise<boolean> => {
+    if (!sessionMatchesAccount(account?.accountId)) return false;
     const text = rawText.trim();
     if (!text) return false;
     if (!agentStatus?.optedIn) {
@@ -13896,11 +13941,11 @@ function App(): React.ReactElement {
       setAgentError(err instanceof Error ? err.message : "Send failed.");
       return false;
     }
-  }, [activeAgentName, agentStatus?.optedIn]);
+  }, [account?.accountId, activeAgentName, agentStatus?.optedIn]);
 
   const onAgentSend = useCallback(async () => {
     const sent = await sendAgentMessage(agentChatInput);
-    if (sent) setAgentChatInput("");
+    if (sent) setAgentChatInput((current) => current === agentChatInput ? "" : current);
   }, [agentChatInput, sendAgentMessage]);
 
   // Poll the agent status every ~3s while the panel is open OR the POV viewport is up (the viewport
@@ -16234,6 +16279,10 @@ function App(): React.ReactElement {
   // Store browse/search (server-side over the 3D Asset Manager): debounced query + paged results.
   const [assetSearch, setAssetSearch] = useState("");
   const [assetBrowse, setAssetBrowse] = useState<AssetLibraryModel[]>([]);
+  const [inspector, setInspector] = useState<{
+    thing: GeneratedThing; catalog?: AssetLibraryModel; measured?: Size | null; fromPrompt?: boolean;
+  } | null>(null);
+  useEffect(() => { setInspector(null); }, [activeWorldId]);
   const [assetBrowsePage, setAssetBrowsePage] = useState(1);
   const [assetBrowseHasNext, setAssetBrowseHasNext] = useState(false);
   const [assetBrowseTotal, setAssetBrowseTotal] = useState(0);
@@ -17170,17 +17219,44 @@ function App(): React.ReactElement {
     }
   }, [account?.accountId]);
 
+  const inboxRequest = useRef(0);
+  React.useLayoutEffect(() => {
+    setWorldChatDmTarget((target) => validChatTarget(target, currentWorldId) ? target : null);
+  }, [currentWorldId]);
+  // Never display an earlier account's private conversations or agent transcript.
+  React.useLayoutEffect(() => {
+    inboxRequest.current++;
+    setWorldChatDmTarget(null);
+    setDirectMessageThreads([]);
+    setDirectMessagesStatus("idle");
+    setAgentStatus(null);
+    setAgentChat([]);
+    setAgentChatInput("");
+    agentMergedKeysRef.current.clear();
+  }, [account?.accountId]);
+
+  // A completion from an old destination may not append or clear text in a new one.
+  React.useLayoutEffect(() => {
+    pendingChatSend.current = null;
+    setWorldChatInput("");
+    setDirectMessageThread([]);
+    setDirectMessageThreadStatus("idle");
+    setDirectMessageNotice(null);
+    setDirectMessageSending(false);
+  }, [account?.accountId, currentWorldId, chatTab, worldChatDmTarget]);
+
   const refreshDirectMessageInbox = useCallback(async (signal?: AbortSignal, showLoading = false) => {
-    if (!account?.accountId) return false;
+    if (!account?.accountId || !sessionMatchesAccount(account.accountId)) return false;
+    const request = ++inboxRequest.current;
     if (showLoading) setDirectMessagesStatus("loading");
     try {
       const threads = await fetchDirectMessageInbox(signal);
+      if (signal?.aborted || request !== inboxRequest.current || !sessionMatchesAccount(account.accountId)) return false;
       setDirectMessageThreads(threads);
       setDirectMessagesStatus("ready");
-      setDirectMessageNotice((current) => current?.kind === "error" ? null : current);
       return true;
     } catch (error) {
-      if (signal?.aborted) return false;
+      if (signal?.aborted || request !== inboxRequest.current) return false;
       if (error instanceof DirectMessagesApiError && (error.status === 404 || error.status === 405)) {
         setDirectMessagesStatus("unavailable");
         return false;
@@ -17209,12 +17285,6 @@ function App(): React.ReactElement {
       setRegistryPresenceStatus("idle");
       setFriendsNotice(null);
       setFriendMutationsBusy(new Set());
-      setDirectMessageThreads([]);
-      setDirectMessagesStatus("idle");
-      setDirectMessageThread([]);
-      setDirectMessageThreadStatus("idle");
-      setDirectMessageNotice(null);
-      setDirectMessageSending(false);
       return;
     }
     if (!worldChatOpen || chatTab !== "dm") return;
@@ -17233,7 +17303,7 @@ function App(): React.ReactElement {
   }, [account?.accountId, chatTab, refreshFriends, worldChatOpen]);
 
   useEffect(() => {
-    if (!account?.accountId || !worldChatOpen || chatTab !== "dm") return;
+    if (!account?.accountId || !worldChatOpen) return;
     const controller = new AbortController();
     const refresh = (showLoading = false) => {
       if (document.visibilityState === "hidden") return;
@@ -17251,7 +17321,12 @@ function App(): React.ReactElement {
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [account?.accountId, chatTab, refreshDirectMessageInbox, worldChatOpen]);
+  }, [account?.accountId, refreshDirectMessageInbox, worldChatOpen]);
+
+  const activeThread = directMessageThreads.find((thread) =>
+    thread.counterpart.kind === worldChatDmTarget?.principalKind &&
+    thread.counterpart.id === worldChatDmTarget?.principalId);
+  const messagesUnavailable = directMessagesStatus === "unavailable";
 
   useEffect(() => {
     if (
@@ -17265,24 +17340,26 @@ function App(): React.ReactElement {
       setDirectMessageThreadStatus("idle");
       return;
     }
-    if (directMessagesStatus === "unavailable") {
+    if (messagesUnavailable) {
       setDirectMessageThreadStatus("error");
       setDirectMessageNotice({ kind: "error", text: "Cross-world messages are not available on this Hyades deployment yet." });
       return;
     }
+    const accountId = account.accountId;
+    if (!sessionMatchesAccount(accountId)) return;
     const target = { kind: worldChatDmTarget.principalKind, principalId: worldChatDmTarget.principalId };
     const controller = new AbortController();
-    setDirectMessageThread([]);
     setDirectMessageThreadStatus("loading");
-    setDirectMessageNotice(null);
+    setDirectMessageNotice((current) => current?.kind === "error" ? null : current);
     void fetchDirectMessageThread(target, { limit: 50, signal: controller.signal })
       .then((page) => {
-        setDirectMessageThread(page.messages);
+        if (controller.signal.aborted || !sessionMatchesAccount(accountId)) return;
+        const messages = page.messages.filter((message) =>
+          message.threadId === page.threadId &&
+          inConversation(message, accountId, { kind: target.kind, id: target.principalId }));
+        setDirectMessageThread((current) => mergeConversation(current, messages));
         setDirectMessageThreadStatus("ready");
-        setDirectMessageThreads((current) => current.map((thread) =>
-          thread.counterpart.kind === target.kind && thread.counterpart.id === target.principalId
-            ? { ...thread, unreadCount: 0 }
-            : thread));
+        setDirectMessageThreads((current) => markFetchedRead(current, messages, accountId));
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted) return;
@@ -17299,10 +17376,10 @@ function App(): React.ReactElement {
   }, [
     account?.accountId,
     chatTab,
-    directMessagesStatus,
-    worldChatDmTarget?.durable,
-    worldChatDmTarget?.principalId,
-    worldChatDmTarget?.principalKind,
+    currentWorldId,
+    activeThread?.lastMessageId,
+    messagesUnavailable,
+    worldChatDmTarget,
     worldChatOpen,
   ]);
 
@@ -17582,7 +17659,6 @@ function App(): React.ReactElement {
         directMessagesStatus !== "unavailable"
       ),
     });
-    setWorldChatChannel("dm");
     setChatTab("dm");
     setWorldChatInput("");
     setDirectMessageNotice(null);
@@ -17597,7 +17673,6 @@ function App(): React.ReactElement {
       principalId: thread.counterpart.id,
       durable: true,
     });
-    setWorldChatChannel("dm");
     setChatTab("dm");
     setWorldChatInput("");
     setDirectMessageNotice(null);
@@ -17615,7 +17690,7 @@ function App(): React.ReactElement {
       position: visitor.position,
     };
     setWorldChatOpen(true);
-    setWorldChatChannel("dm");
+    setChatTab("dm");
     setWorldChatDmTarget(target);
     setWorldChatInput("");
   };
@@ -17660,26 +17735,24 @@ function App(): React.ReactElement {
     }
     toggleMic();
   };
-  const visibleWorldChat = snapshot.worldChat.filter((message) => {
-    if (worldChatChannel === "world") return message.channel === "world";
-    if (worldChatChannel === "dm") {
-      if (message.channel !== "dm") return false;
-      const selfId = snapshot.visitorId;
-      const targetId = worldChatDmTarget?.visitorId;
-      const involvesSelf =
-        !selfId || message.visitorId === selfId || message.recipientId === selfId;
-      if (!targetId) return involvesSelf;
-      return (
-        involvesSelf &&
-        (message.visitorId === targetId || message.recipientId === targetId)
-      );
-    }
-    if (message.channel !== "nearby") return false;
-    if (!message.position || !snapshot.visitorPosition) return true;
-    return distance2D(snapshot.visitorPosition, message.position) <= 36;
-  });
+  const visibleWorldChat = worldChatChannel
+    ? snapshot.worldChat.filter((message) => chatVisible(
+      message, snapshot.visitorId, snapshot.visitorPosition, worldChatChannel, worldChatDmTarget?.visitorId,
+    ))
+    : [];
+  const latestMessageId = worldChatChannel === "dm" && worldChatDmTarget?.durable
+    ? directMessageThread[directMessageThread.length - 1]?.messageId
+    : visibleWorldChat[visibleWorldChat.length - 1]?.id;
+  React.useLayoutEffect(() => {
+    followChat.current = true;
+  }, [worldChatOpen, chatTab, worldChatDmTarget, currentWorldId]);
+  React.useLayoutEffect(() => {
+    const log = chatLogRef.current;
+    if (log && followChat.current) log.scrollTop = log.scrollHeight;
+  }, [worldChatOpen, chatTab, worldChatDmTarget, currentWorldId, latestMessageId]);
   const sendDurableDirectMessage = async () => {
     if (
+      !account?.accountId || messagesUnavailable ||
       !worldChatDmTarget?.durable ||
       !worldChatDmTarget.principalKind ||
       !worldChatDmTarget.principalId ||
@@ -17693,13 +17766,17 @@ function App(): React.ReactElement {
     const text = worldChatInput.trim();
     const idempotencyKey = globalThis.crypto?.randomUUID?.()
       ?? `tellus-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const request = Symbol();
+    pendingChatSend.current = request;
     setDirectMessageSending(true);
     setDirectMessageNotice(null);
     try {
       const result = await sendDirectMessage(target, text, idempotencyKey);
-      setDirectMessageThread((current) => current.some((message) => message.messageId === result.message.messageId)
-        ? current
-        : [...current, result.message]);
+      if (pendingChatSend.current !== request || !sessionMatchesAccount(account.accountId)) return;
+      if (!inConversation(result.message, account.accountId, { kind: target.kind, id: target.principalId })) {
+        throw new Error("Message response did not match this conversation.");
+      }
+      setDirectMessageThread((current) => mergeConversation(current, [result.message]));
       setDirectMessageThreadStatus("ready");
       setWorldChatInput("");
       if (result.deliveryPending) {
@@ -17712,16 +17789,21 @@ function App(): React.ReactElement {
       }
       void refreshDirectMessageInbox();
     } catch (error) {
+      if (pendingChatSend.current !== request) return;
       setDirectMessageNotice({
         kind: "error",
         text: error instanceof Error ? error.message : "The message could not be sent.",
       });
     } finally {
-      setDirectMessageSending(false);
+      if (pendingChatSend.current === request) {
+        pendingChatSend.current = null;
+        setDirectMessageSending(false);
+      }
     }
   };
   const sendWorldChatMessage = () => {
-    if (worldChatChannel === "dm" && !worldChatDmTarget) return;
+    if (!worldChatChannel || pendingChatSend.current || !sessionMatchesAccount(account?.accountId)) return;
+    if (worldChatChannel === "dm" && !validChatTarget(worldChatDmTarget, currentWorldId)) return;
     if (worldChatChannel === "dm" && worldChatDmTarget?.durable) {
       void sendDurableDirectMessage();
       return;
@@ -17732,8 +17814,17 @@ function App(): React.ReactElement {
       agentStatus?.visitorId &&
       worldChatDmTarget.visitorId === agentStatus.visitorId
     ) {
+      const request = Symbol();
+      pendingChatSend.current = request;
+      setDirectMessageSending(true);
       void sendAgentMessage(worldChatInput).then((sent) => {
-        if (!sent) return;
+        if (pendingChatSend.current !== request) return;
+        pendingChatSend.current = null;
+        setDirectMessageSending(false);
+        if (!sent) {
+          setDirectMessageNotice({ kind: "error", text: "Unable to reach your agent. Check the agent tab." });
+          return;
+        }
         setWorldChatInput("");
         setChatTab("agent");
       });
@@ -17742,8 +17833,8 @@ function App(): React.ReactElement {
     const sent = worldRef.current?.sendWorldChat(
       worldChatInput,
       worldChatChannel,
-      worldChatDmTarget?.visitorId,
-      worldChatDmTarget?.name,
+      worldChatChannel === "dm" ? worldChatDmTarget?.visitorId : undefined,
+      worldChatChannel === "dm" ? worldChatDmTarget?.name : undefined,
       account?.nip05?.trim() || account?.label?.trim() || undefined,
     );
     if (sent) setWorldChatInput("");
@@ -17976,26 +18067,23 @@ function App(): React.ReactElement {
                     ? worldChatDmTarget
                       ? `DM - ${worldChatDmTarget.name}`
                       : "DMs"
-                    : "World Chat"}
+                    : chatTab === "nearby" ? "Nearby · 36 m" : "World Chat"}
               </span>
               <button type="button" className="panel-mini-button" onClick={() => setWorldChatOpen(false)}>
                 Close
               </button>
             </header>
             <nav className="mini-chat-tabs" aria-label="Chat channels">
-              {(["world", "dm", "agent"] as const).map((tab) => (
+              {(["world", "nearby", "dm", "agent"] as const).map((tab) => (
                 <button
                   key={tab}
                   type="button"
                   className={chatTab === tab ? "active" : ""}
-                  onClick={() => {
-                    setChatTab(tab);
-                    if (tab === "world" || tab === "dm") setWorldChatChannel(tab);
-                  }}
+                  onClick={() => setChatTab(tab)}
                 >
                   {tab === "dm" ? (
                     <>DMs{directMessageUnreadCount > 0 && <span className="mini-chat-tab-badge" aria-label={`${directMessageUnreadCount} unread messages`}>{directMessageUnreadCount}</span>}</>
-                  ) : tab === "agent" ? activeAgentName : "World"}
+                  ) : tab === "agent" ? activeAgentName : tab === "nearby" ? "Nearby" : "World"}
                 </button>
               ))}
             </nav>
@@ -18003,7 +18091,7 @@ function App(): React.ReactElement {
             {chatTab !== "agent" && (
               <>
                 {worldChatChannel === "dm" && (
-              <>
+              <div className="mini-chat-directory">
               {account && (
                 <section className="mini-chat-threads" aria-labelledby="mini-chat-threads-title">
                   <div className="mini-chat-friends-heading">
@@ -18170,14 +18258,17 @@ function App(): React.ReactElement {
                   </>
                 )}
               </div>
-              </>
+              </div>
             )}
-            {worldChatChannel === "dm" && worldChatDmTarget?.durable && directMessageNotice && (
+            {worldChatChannel === "dm" && worldChatDmTarget && directMessageNotice && (
               <p className={`mini-chat-friends-notice ${directMessageNotice.kind}`} role={directMessageNotice.kind === "error" ? "alert" : "status"} aria-live="polite">
                 {directMessageNotice.text}
               </p>
             )}
-            <div className="mini-chat-log" role="log" aria-live="polite">
+            <div className="mini-chat-log" role="log" aria-live="polite" ref={chatLogRef}
+              onScroll={({ currentTarget: log }) => {
+                followChat.current = log.scrollHeight - log.scrollTop - log.clientHeight < 24;
+              }}>
               {worldChatChannel === "dm" && worldChatDmTarget?.durable ? directMessageThread.map((message) => {
                 const fromMe = message.sender.kind === "account" && message.sender.id === account?.accountId;
                 const senderName = fromMe
@@ -18243,10 +18334,12 @@ function App(): React.ReactElement {
             </div>
             <textarea
               className="mini-chat-input"
+              aria-label={worldChatChannel === "dm" ? "Direct message" :
+                worldChatChannel === "nearby" ? "Nearby message" : "World message"}
               value={worldChatInput}
               maxLength={worldChatChannel === "dm" && worldChatDmTarget?.durable ? 2000 : 800}
               rows={2}
-              disabled={(worldChatChannel === "dm" && !worldChatDmTarget) || directMessageSending || (Boolean(worldChatDmTarget?.durable) && directMessagesStatus === "unavailable")}
+              disabled={(worldChatChannel === "dm" && !worldChatDmTarget) || directMessageSending || (worldChatChannel === "dm" && worldChatDmTarget?.durable && directMessagesStatus === "unavailable")}
               placeholder={
                 worldChatChannel === "dm"
                   ? worldChatDmTarget
@@ -18258,7 +18351,8 @@ function App(): React.ReactElement {
               }
               onChange={(event) => setWorldChatInput(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.shiftKey) {
+                event.stopPropagation();
+                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
                   event.preventDefault();
                   sendWorldChatMessage();
                 }
@@ -18268,7 +18362,7 @@ function App(): React.ReactElement {
               <button
                 type="button"
                 className="mini-chat-submit"
-                disabled={!worldChatInput.trim() || (worldChatChannel === "dm" && !worldChatDmTarget) || directMessageSending || (Boolean(worldChatDmTarget?.durable) && directMessagesStatus === "unavailable")}
+                disabled={!worldChatInput.trim() || (worldChatChannel === "dm" && !worldChatDmTarget) || directMessageSending || (worldChatChannel === "dm" && worldChatDmTarget?.durable && directMessagesStatus === "unavailable")}
                 onClick={sendWorldChatMessage}
               >
                 {directMessageSending ? "Sending..." : "Send"}
@@ -18321,6 +18415,7 @@ function App(): React.ReactElement {
             {debugPanel}
             <div className="brand-hud-actions">
               <AuthControls />
+              <GraphicsControls worldRef={worldRef} fps={<DebugFpsValue worldRef={worldRef} />} />
               <details className="world-help">
                 <summary title="Controls" aria-label="Controls">
                   <CircleHelp size={16} />
@@ -20476,6 +20571,10 @@ function App(): React.ReactElement {
                 <ArrowDown size={17} />
               </button>
             </div>
+            <button type="button" className="asset-inspect-open" onClick={() => {
+              const current = worldRef.current?.inspectGenerated(activeSelectedThing.id);
+              if (current) setInspector(current);
+            }}>Size &amp; rotation</button>
             <div className="selected-transform-stack" aria-label="Scale controls">
               <button
                 type="button"
@@ -20573,9 +20672,7 @@ function App(): React.ReactElement {
                     type="button"
                     title={`${model.name}${model.reuseReason ? ` - ${model.reuseReason}` : ""}`}
                     onClick={() => {
-                      worldRef.current?.addLibraryAsset(model);
-                      setPrompt("");
-                      setCreatePromptOpen(false);
+                      setInspector({ thing: catalogThing(model), catalog: model, fromPrompt: true });
                     }}
                   >
                     {model.hasThumbnail && !model.id.startsWith("world:") ? (
@@ -20588,7 +20685,7 @@ function App(): React.ReactElement {
                       <Box size={15} />
                     )}
                     <span>{model.name}</span>
-                    <small>Place</small>
+                    <small>Preview</small>
                   </button>
                 ))}
               </div>
@@ -20627,6 +20724,17 @@ function App(): React.ReactElement {
         />
       )}
 
+      {inspector && (
+        <AssetInspector {...inspector} onClose={() => setInspector(null)} onApply={pose => {
+          if (inspector.catalog) {
+            worldRef.current?.addLibraryAsset(inspector.catalog, { pose });
+            if (inspector.fromPrompt) { setPrompt(""); setCreatePromptOpen(false); }
+          } else {
+            worldRef.current?.editGeneratedPose(inspector.thing.id, pose);
+          }
+          setInspector(null);
+        }} />
+      )}
       {assetPanelOpen && (
       <aside className="tool-panel asset-tool-panel" aria-label="Asset panel">
         {assetPanelOpen && (
@@ -20863,7 +20971,7 @@ function App(): React.ReactElement {
                       <AssetTile
                         key={model.id}
                         model={model}
-                        onSelect={(m) => worldRef.current?.addLibraryAsset(m)}
+                        onSelect={catalog => setInspector({ thing: catalogThing(catalog), catalog })}
                       />
                     ))}
                   </div>
