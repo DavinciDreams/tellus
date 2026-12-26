@@ -84,8 +84,8 @@ function principal(value: unknown): DirectMessagePrincipal | undefined {
   if (!value || typeof value !== "object") return undefined;
   const row = value as Record<string, unknown>;
   const id = cleanString(row.id);
-  if (!id) return undefined;
-  return { kind: row.kind === "agent" ? "agent" : "account", id };
+  if (!id || (row.kind !== "account" && row.kind !== "agent")) return undefined;
+  return { kind: row.kind, id };
 }
 
 export function parseDirectMessageInbox(value: unknown): DirectMessageThreadSummary[] {
@@ -101,7 +101,8 @@ export function parseDirectMessageInbox(value: unknown): DirectMessageThreadSumm
     const lastMessageId = cleanString(row.lastMessageId);
     const lastMessageAtMs = finiteNonnegative(row.lastMessageAtMs);
     const unreadCount = finiteNonnegative(row.unreadCount);
-    if (!threadId || !counterpart || !lastMessageId || lastMessageAtMs === undefined || unreadCount === undefined) continue;
+    if (!threadId || !counterpart || !lastMessageId || lastMessageAtMs === undefined ||
+        lastMessageAtMs > 8_640_000_000_000_000 || unreadCount === undefined) continue;
     byThread.set(threadId, {
       threadId,
       counterpart,
@@ -123,7 +124,8 @@ function parseMessage(value: unknown): DirectMessage | undefined {
   const recipient = principal(row.recipient);
   const text = cleanString(row.text);
   const sentAtMs = finiteNonnegative(row.sentAtMs);
-  if (!messageId || !threadId || !sender || !recipient || !text || sentAtMs === undefined) return undefined;
+  if (!messageId || !threadId || !sender || !recipient || !text ||
+      sentAtMs === undefined || sentAtMs > 8_640_000_000_000_000) return undefined;
   return {
     messageId,
     threadId,

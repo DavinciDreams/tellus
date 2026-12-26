@@ -195,6 +195,13 @@ export function sessionAccountId(): string | null {
   return session.account?.accountId ?? parseToken(session.token)?.accountId ?? null;
 }
 
+// The fetch wrapper reads the current token on every request. A different tab can
+// change it before this tab gets its storage event, even before the profile updates.
+export function sessionMatchesAccount(accountId?: string): boolean {
+  const session = getSession();
+  return (session ? parseToken(session.token)?.accountId : undefined) === accountId;
+}
+
 function sessionToken(): string | null {
   return getSession()?.token ?? null;
 }
@@ -270,6 +277,15 @@ let sessionFetchInstalled = false;
 export function installSessionFetch(): void {
   if (sessionFetchInstalled || typeof window === "undefined") return;
   sessionFetchInstalled = true;
+  // Recreate the world socket, visitor identity, and private UI together, just
+  // as the sign-in and sign-out controls do. Same-account renewals keep the visit.
+  window.addEventListener("storage", (event) => {
+    if (event.storageArea !== window.localStorage) return;
+    if (event.key === null || (event.key === SESSION_KEY &&
+      parseToken(event.oldValue ?? "")?.accountId !== parseToken(event.newValue ?? "")?.accountId)) {
+      window.location.reload();
+    }
+  });
   const originalFetch = window.fetch.bind(window);
   window.fetch = (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     try {
