@@ -178,6 +178,7 @@ import { WORLD_RADIUS, WORLD_SCALE, setWorldScale, worldScaleForId, scaledPlayer
 import { readJsonResponse, clamp, rand, isRecord, makeId, browserUuid, distance2D, promptIncludesAny, finiteNumber, sanitizeLogText, extractErrorMessage } from "./tellus-utils";
 import { parseWaterSettings, runtimeConfig, applyRuntimeConfig, loadRuntimeConfigFile, loadRuntimeConfig, worldApiUrl } from "./tellus-runtime-config";
 import { applyActiveBiomeMixRegistryForWorld } from "./tellus-biome-mix";
+import { createPetTravel, greetingPoint, mayAdopt, ownPet } from "./tellus-pet-travel";
 import { tellusWorldHttpUrl, tellusAssetLibraryUrl, tellusWorldWebSocketUrl, tellusVisitorId, tellusUserId, tellusAgentUrl, absoluteAssetForgeUrl, tellusApiUrl, absoluteTellusApiUrl, assetStoreGameOptimizedModelUrl, assetStoreIdFromModelUrl, assetStoreLodModelUrl, assetStoreOptimizedAssetUrls, toAssetId } from "./tellus-urls-identity";
 import { terrainSculptOffsets, setTerrainStateDirty, setInitialWorldGeneratedThings, setInitialWorldPresence, terrainPaint, terrainStateDirty, terrainStateLoaded, terrainStateRevision, tellusWorldBackendAvailable, initialWorldGeneratedThings, initialWorldPresence, terrainPaintCode, terrainPaintKindFromCode, isTerrainPaintMode, terrainVertexColor, terrainGridIndex, distantTerrainGridIndex, terrainSculptOffsetAt, centralTerrainGridCoords, centralTerrainPaintAt, distantIslandLocalPoint, distantIslandWorldPoint, createDistantIslandSpec, distantIslandSpecs, rebuildDistantIslandSpecs, distantIslandLocalRadius, distantIslandSculptOffsetAt, distantIslandGridWorldPoint, distantTerrainGridCoords, distantTerrainPaintAt, nearestDistantIsland, distantIslandHeight, groundedPosition, groundHeightAt, normalizedDiscPosition, oceanPosition, waterBlockedByLand, waterVehiclePosition, distantIslandShorePosition, vehicleMode, isMountThing, isVehicleThing, isFreeMovingVehicle, airPosition, DEFAULT_AIR_GROUND_RELATIVE_OFFSET, movedVehiclePosition, baseTerrainHeight, terrainHeight, terrainKind, pondWaterLevel, terrainOffsetsPayload, terrainPaintPayload, distantTerrainOffsetsPayload, distantTerrainPaintPayload, tellusState, tellusStatePayload, terrainStorageKey, isResetTerrainState, saveTerrainStateLocally, loadTerrainStateLocally, applyTellusTerrainState, applyWorldTerrainTemplate, terrainFromWorldPatch, presenceFromWorldPatch, generatedFromWorldPatch, loadTellusWorldState, saveTellusWorldState, loadTellusState, loadChunkedWorldBounds, saveTellusStateSoon, saveTellusStateNow, isStalePendingGeneratedThing, setChunkedHeightProvider, setChunkedFlatGround, onTerrainTemplateLoaded, activeEvoflowWorldBiomeCellAt } from "./tellus-terrain";
 import {
@@ -517,7 +518,7 @@ function portalRejectionMessage(reason: string): string {
 function createTellusWorld(
   container: HTMLElement,
   onSnapshot: (snapshot: TellusSnapshot) => void,
-  options: { initialInteriorSceneUrl?: string } = {},
+  options: { initialInteriorSceneUrl?: string; ridingPet?: string } = {},
 ): TellusWorldApi {
   let destroyed = false;
   let animationId = 0;
@@ -993,6 +994,29 @@ function createTellusWorld(
   const visitorId = tellusVisitorId();
   const userId = tellusUserId();
   const petOwnerId = userId || visitorId;
+  const petWorld = runtimeConfig.worldId;
+  const petBackend = runtimeConfig.worldApiBase;
+  const pendingGreetings = new Map<string, number>();
+  const petTravel = createPetTravel({
+    owner: petOwnerId, visitorId, world: petWorld, backend: petBackend,
+    current: () => !destroyed && runtimeConfig.worldId === petWorld && tellusUserId() === petOwnerId &&
+      runtimeConfig.worldApiBase === petBackend && (!petBackend || tellusWorldBackendAvailable),
+    arrival: (index) => greetingPoint(visitorPosition, yaw, index, Boolean(interiorObject)),
+    url: (id, route) => worldApiUrl(
+      `/api/world/${encodeURIComponent(id)}/${route}?userId=${encodeURIComponent(petOwnerId)}`,
+    ),
+    accept: (pet) => {
+      if (!thingById(pet.id)) applyRemoteGeneratedThing(pet);
+      const returned = thingById(pet.id);
+      if (returned && ownPet(returned, petOwnerId) && options.ridingPet === pet.id && !sailingThingId) {
+        pendingGreetings.delete(pet.id);
+        returned.position = { ...visitorPosition };
+        boardGenerated(returned.id);
+      }
+      saveGeneratedPlacementSnapshot();
+      publish();
+    },
+  });
   const remoteVisitorMeshes = new Map<string, THREE.Group>();
   const remoteVisitors = new Map<string, WorldPresence>();
   let nextRemoteRideUpdate = 0;
@@ -1275,6 +1299,7 @@ function createTellusWorld(
     if (loadingOverlayRemoved) return;
     loadingOverlayRemoved = true;
     worldReadyFired = true;
+    void petTravel.reunite();
     loadingOverlay.classList.add("tellus-entry-loading--hidden");
     // Remove after the CSS fade so it doesn't linger in the DOM.
     window.setTimeout(() => loadingOverlay.remove(), 700);
@@ -5088,6 +5113,7 @@ function createTellusWorld(
 
     socket.addEventListener("open", () => {
       sendPresenceUpdate(true);
+      if (worldReadyFired) void petTravel.reunite();
     });
 
     socket.addEventListener("close", () => {
@@ -7154,7 +7180,13 @@ function createTellusWorld(
         normalized.petOwnerId === undefined
           ? existing.petOwnerId
           : normalized.petOwnerId || undefined;
-      const locallyFollowedPet = nextPetOwnerId === petOwnerId;
+      const locallyFollowedPet = ownPet({ ...normalized, petOwnerId: nextPetOwnerId }, petOwnerId);
+      if (locallyFollowedPet && !ownPet(existing, petOwnerId)) {
+        petTravel.remember();
+        pendingGreetings.set(existing.id, performance.now());
+      } else if (!locallyFollowedPet) {
+        pendingGreetings.delete(existing.id);
+      }
       existing.kind = normalized.kind as GeneratedKind;
       existing.prompt = normalized.prompt;
       existing.creatorId = normalized.creatorId as AgentId | "visitor";
@@ -7246,6 +7278,10 @@ function createTellusWorld(
       petOwnerId: normalized.petOwnerId || undefined,
       animationClips: normalized.animationClips,
     };
+    if (ownPet(thing, petOwnerId)) {
+      petTravel.remember();
+      pendingGreetings.set(thing.id, performance.now());
+    }
     if (vehicleMode(thing) === "water" && thing.verticalOffset !== undefined) {
       const surface = waterVehiclePositionForCurrentWorld(thing.position.x, thing.position.z);
       thing.position.y = surface.y + clamp(thing.verticalOffset, -40, 40);
@@ -7406,6 +7442,7 @@ function createTellusWorld(
     if (selectedThingId === id) selectedThingId = undefined;
     syncTransformControls();
     if (sailingThingId === id) sailingThingId = undefined;
+    pendingGreetings.delete(id);
     petGroundRaycastState.delete(id);
     reevaluateInstanceGroup(removedModelUrl); // group may now drop below 2 → pop the survivor out
     saveGeneratedPlacementSnapshot();
@@ -7498,7 +7535,7 @@ function createTellusWorld(
   const petAnimationModes = new Map<string, GeneratedMotionMode>();
   const lastPetOwnerPosition = { x: visitorPosition.x, z: visitorPosition.z };
   const localPetThings = (): GeneratedThing[] =>
-    generated.filter((thing) => thing.petOwnerId === petOwnerId && thing.id !== sailingThingId);
+    generated.filter((thing) => ownPet(thing, petOwnerId) && thing.id !== sailingThingId);
 
   // footprintGroundY(At) raycasts the LIVE rendered terrain mesh up to 9x (a center sample + an 8-point
   // footprint ring) per call — expensive at 60fps, and this cost MULTIPLIES per followed pet (a rider with
@@ -7582,12 +7619,24 @@ function createTellusWorld(
     const ownerMoving = !forceTeleport && ownerMoveDistance > 0.04;
     lastPetOwnerPosition.x = visitorPosition.x;
     lastPetOwnerPosition.z = visitorPosition.z;
-    if (pets.length === 0) return;
+    if (pets.length === 0 || tellusUserId() !== petOwnerId) return;
     const nowMs = performance.now();
     let changed = false;
     for (let index = 0; index < pets.length; index++) {
       const pet = pets[index];
       if (ambientPhysics.has(pet.id)) continue;
+      const waitingSince = pendingGreetings.get(pet.id);
+      if (waitingSince !== undefined) {
+        // A hidden loading screen or a pending GLB would swallow the reunion.
+        if (!worldReadyFired || forceTeleport || delta <= 0) continue;
+        if (pet.modelUrl && generatedMeshes.get(pet.id)?.userData.loadedModelUrl !== pet.modelUrl &&
+            nowMs - waitingSince < 15000) continue;
+        pendingGreetings.delete(pet.id);
+        if (!isFreeMovingVehicle(pet)) {
+          const start = greetingPoint(visitorPosition, yaw, index, Boolean(interiorObject));
+          pet.position = groundedPositionForCurrentSurface(start.x, start.z, start);
+        }
+      }
       const target = petFollowTarget(pet, index);
       const dx = target.x - pet.position.x;
       const dy = target.y - pet.position.y;
@@ -7899,7 +7948,6 @@ function createTellusWorld(
       pipelineId: source.pipelineId,
       generationStatus: source.generationStatus,
       animation: source.animation,
-      petOwnerId: source.petOwnerId,
       animationClips: source.animationClips,
     };
     generated.push(clone);
@@ -8282,7 +8330,9 @@ function createTellusWorld(
 
   const setGeneratedPet = (id: string, isPet: boolean) => {
     const thing = thingById(id);
-    if (!thing) return;
+    if (!thing || !mayAdopt(thing, petOwnerId) || tellusUserId() !== petOwnerId) return false;
+    pendingGreetings.delete(id);
+    if (isPet) petTravel.remember();
     thing.petOwnerId = isPet ? petOwnerId : undefined;
     petLastPublishAt.delete(id);
     petAnimationModes.delete(id);
@@ -8312,6 +8362,7 @@ function createTellusWorld(
     });
     publishGeneratedThing(thing);
     publish();
+    return true;
   };
 
   const chooseLocation = (request: GenerateRequest): Vec3 => {
@@ -12270,7 +12321,7 @@ function createTellusWorld(
                 : a.follow === false
                   ? false
                   : true;
-          setGeneratedPet(thing.id, isPet);
+          if (!setGeneratedPet(thing.id, isPet)) return { ok: false, error: "This companion belongs to another player." };
           return { ok: true, id: thing.id, pet: isPet, petOwnerId: isPet ? petOwnerId : null };
         }
         case "enterPortal": {
@@ -13053,6 +13104,7 @@ interface TerrainTuningDraft {
 interface PendingPortalTransfer {
   things: WorldGeneratedThing[];
   mountedThingId?: string;
+  ridingPet?: string;
   arrival: { x: number; z: number } | null;
 }
 
@@ -15700,46 +15752,6 @@ function App(): React.ReactElement {
       z: z + dz * PORTAL_ARRIVAL_EXIT_OFFSET,
     };
   };
-  const transferPetThings = (
-    pets: GeneratedThing[],
-    arrival: { x: number; z: number } | null,
-  ): WorldGeneratedThing[] =>
-    pets.map((thing, index) => {
-      const angle = Math.PI + (index % 2 === 0 ? -0.45 : 0.45);
-      const row = Math.floor(index / 2);
-      const distance = 3.6 + row * 1.2;
-      const position = arrival
-        ? {
-            x: arrival.x + Math.sin(angle) * distance,
-            y: thing.position.y,
-            z: arrival.z + Math.cos(angle) * distance,
-          }
-        : { ...thing.position };
-      return {
-        id: thing.id,
-        kind: thing.kind,
-        prompt: thing.prompt,
-        creatorId: thing.creatorId,
-        ownerUserId: thing.ownerUserId,
-        position,
-        rotationX: thing.rotationX,
-        rotationY: thing.rotationY,
-        rotationZ: thing.rotationZ,
-        scale: thing.scale,
-        color: thing.color,
-        verticalOffset: groundRelativeOffset(thing.verticalOffset),
-        vehicleMode: thing.vehicleMode,
-        hasAnimations: thing.hasAnimations,
-        assetStoreModelId: thing.assetStoreModelId,
-        modelUrl: thing.modelUrl,
-        pipelineId: thing.modelUrl ? undefined : thing.pipelineId,
-        generationStatus: thing.modelUrl ? "ready" : thing.generationStatus,
-        animation: thing.animation ?? "",
-        petOwnerId: thing.petOwnerId,
-        animationClips: thing.animationClips,
-        updatedAt: new Date().toISOString(),
-      };
-    });
   const transferMountedThing = (
     thing: GeneratedThing | undefined,
     arrival: { x: number; z: number } | null,
@@ -15785,13 +15797,6 @@ function App(): React.ReactElement {
     if (ps.sceneUrl) {
       pendingInteriorSceneUrlsRef.current[ps.toWorldId] = ps.sceneUrl;
     }
-    const ownerIds = new Set(
-      [snapshot.userId, snapshot.visitorId, tellusUserId(), tellusVisitorId()]
-        .filter((id): id is string => typeof id === "string" && id.length > 0),
-    );
-    const pets = snapshot.generated.filter(
-      (thing) => !!thing.petOwnerId && ownerIds.has(thing.petOwnerId) && thing.id !== snapshot.sailingThingId,
-    );
     const mountedThing = snapshot.sailingThingId
       ? snapshot.generated.find((thing) => thing.id === snapshot.sailingThingId)
       : undefined;
@@ -15799,18 +15804,14 @@ function App(): React.ReactElement {
       ps.spawn && !(isChunkedWorldId(ps.toWorldId) && Math.hypot(ps.spawn.x, ps.spawn.z) < 1)
         ? portalArrivalPosition(ps.spawn.x, ps.spawn.z)
         : null;
-    const petTransfers = transferPetThings(pets, arrival);
-    const mountedTransfer = transferMountedThing(mountedThing, arrival);
-    const transfers = mountedTransfer ? [...petTransfers, mountedTransfer] : petTransfers;
-    for (const pet of pets) {
-      worldRef.current?.deleteGenerated(pet.id);
-    }
-    if (mountedThing) {
-      worldRef.current?.deleteGenerated(mountedThing.id);
-    }
-    if (transfers.length > 0 || arrival) {
+    // Pets travel independently of the portal timer, including a ridden companion.
+    const ridingPet = mountedThing && ownPet(mountedThing, tellusUserId()) ? mountedThing.id : undefined;
+    const mountedTransfer = transferMountedThing(mountedThing?.petOwnerId ? undefined : mountedThing, arrival);
+    if (mountedTransfer) worldRef.current?.deleteGenerated(mountedTransfer.id);
+    if (mountedTransfer || ridingPet || arrival) {
       pendingPortalTransfersRef.current[ps.toWorldId] = {
-        things: transfers,
+        things: mountedTransfer ? [mountedTransfer] : [],
+        ridingPet,
         mountedThingId: mountedTransfer?.id,
         arrival,
       };
@@ -16918,10 +16919,10 @@ function App(): React.ReactElement {
         if (initialInteriorSceneUrl) {
           delete pendingInteriorSceneUrlsRef.current[activeWorldId];
         }
-        world = createTellusWorld(container, setSnapshot, { initialInteriorSceneUrl });
+        const portalTransfer = pendingPortalTransfersRef.current[activeWorldId];
+        world = createTellusWorld(container, setSnapshot, { initialInteriorSceneUrl, ridingPet: portalTransfer?.ridingPet });
         worldRef.current = world;
         const mountedWorld = world;
-        const portalTransfer = pendingPortalTransfersRef.current[activeWorldId];
         if (portalTransfer) {
           delete pendingPortalTransfersRef.current[activeWorldId];
           window.setTimeout(() => {
@@ -20408,7 +20409,9 @@ function App(): React.ReactElement {
                 <button
                   type="button"
                   className="selected-name-action"
-                  title={selectedThingIsLocalPet ? "Stop this companion from following you" : "Make this asset your pet companion"}
+                  disabled={!mayAdopt(activeSelectedThing, localPetOwnerId)}
+                  title={!mayAdopt(activeSelectedThing, localPetOwnerId) ? "Belongs to another player" :
+                    selectedThingIsLocalPet ? "Stop this companion from following you" : "Make this asset your pet companion"}
                   onClick={() =>
                     worldRef.current?.setGeneratedPet(
                       activeSelectedThing.id,
