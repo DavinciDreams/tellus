@@ -15,6 +15,16 @@ describe("visitor name helpers", () => {
     expect(friendlyVisitorName("visitor-remote", "You", "visitor-self")).toBe("Player visito");
   });
 
+  it("uses the chosen MCP name while distinguishing unnamed keys on the same account", () => {
+    const one = "mcp:account:one";
+    const two = "mcp:account:two";
+    expect(friendlyVisitorName(one, "  Rowan ")).toBe("Rowan");
+    expect(friendlyVisitorName(one, one)).toMatch(/^Player [0-9A-Z]{5}$/);
+    expect(friendlyVisitorName(one, "You")).toBe(friendlyVisitorName(one));
+    expect(friendlyVisitorName(one)).not.toBe(friendlyVisitorName(two));
+    expect(friendlyVisitorName(one, "Rowan", one)).toBe("You");
+  });
+
   it("builds friendly agent and anonymous player names", () => {
     expect(friendlyVisitorName("agent:user-solar-guide-abcdef123456")).toBe("Solar Guide");
     expect(friendlyVisitorName("visitor-abcdef")).toBe("Player visito");
