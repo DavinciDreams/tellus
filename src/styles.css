@@ -1632,6 +1632,18 @@ textarea::placeholder {
   gap: 7px;
 }
 
+.mini-chat-count {
+  align-self: center;
+  font-variant-numeric: tabular-nums;
+  color: var(--hud-text);
+  font-size: 12px;
+}
+
+.mini-chat-input[aria-invalid="true"] + .mini-chat-actions .mini-chat-count {
+  color: var(--hud-gold-bright);
+  font-weight: 700;
+}
+
 .mini-chat-submit {
   width: 78px;
   min-height: 32px;
@@ -4674,7 +4686,13 @@ textarea::placeholder {
   font-size: 11px;
 }
 
+.asset-drawer, .asset-avatar-tab {
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .asset-avatar-motion {
+  min-width: 0;
   display: flex;
   gap: 6px;
   margin-bottom: 8px;
@@ -4689,7 +4707,7 @@ textarea::placeholder {
   font: 600 13px/1.35 system-ui, sans-serif;
 }
 
-.asset-avatar-motion select { flex: 1; min-width: 0; }
+.asset-avatar-motion select { flex: 1; width: 0; min-width: 0; }
 .asset-avatar-motion button { color: var(--hud-gold-bright); cursor: pointer; }
 .asset-avatar-motion button:disabled { opacity: 0.55; cursor: default; }
 
