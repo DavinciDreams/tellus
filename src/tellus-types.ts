@@ -418,11 +418,11 @@ export interface TellusWorldApi {
     measured: import("./tellus-asset-sizing").Size | null;
   } | null;
   liftGenerated(id: string, amount: number): void;
-  groundGenerated(id: string): void;
+  groundGenerated(id: string): boolean;
   deleteGenerated(id: string): void;
   cloneGenerated(id: string): void;
-  moveGeneratedToWater(id: string): void;
-  boardGenerated(id: string): void;
+  moveGeneratedToWater(id: string): boolean;
+  boardGenerated(id: string): boolean;
   disembark(): void;
   setGeneratedPet(id: string, isPet: boolean): void;
   setTerrainBrush(mode: TerrainEditMode | null): void;
@@ -475,6 +475,7 @@ export interface TellusWorldApi {
   // presence so other players swap your avatar too.
   setAvatarSelection(avatarId: string): void;
   getAvatarSelection(): string;
+  playAvatarMotion(name: string): boolean;
   // Avatar size multiplier (the picker "Size" slider; clamped [0.1, 8], 1 = default). VISUAL-ONLY
   // — physics/collision/movement are untouched. Rescales the local silhouette live (no rig
   // rebuild), persists to localStorage "tellus.avatarScale" and broadcasts over presence.

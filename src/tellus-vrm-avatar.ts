@@ -37,7 +37,7 @@ export const AVATAR_IDS: readonly string[] = [
   "6a211fda90ef2a93f06a2640", // Blue Atlantean
 ];
 
-export type RigClipName = "idle" | "walk" | "jump" | "wave";
+export type RigClipName = "idle" | "walk" | "jump" | "wave" | "swim" | "float";
 
 // There is no jump VRMA in the store yet — when one lands, set CLIP_IDS.jump and the rig uses it
 // automatically (until then airborne holds the walk clip mid-stride; see enterAirborne()).
@@ -45,6 +45,8 @@ export const CLIP_IDS: Record<RigClipName, string | undefined> = {
   idle: "6a20d88a90ef2a93f06a2037", // Idle
   walk: "6a20d93d90ef2a93f06a2049", // Walking
   jump: undefined,
+  swim: undefined,
+  float: undefined,
   wave: "6a20d72890ef2a93f06a2027", // Stand Up and Wave
 };
 
@@ -183,6 +185,7 @@ export interface AvatarRig {
   playEmote(name: string): void;
   /** Horizontal speed in world units/sec — drives walk/idle (with hysteresis + clip timescale). */
   setMoving(speed: number): void;
+  setSwimming(swimming: boolean): void;
   setAirborne(airborne: boolean): void;
   /** Hold a looped seated pose while riding, falling back harmlessly when the rig has no sit clip. */
   setMounted(mounted: boolean): void;
@@ -444,7 +447,7 @@ function vrmaCategoryForName(name: string): VrmaCategoryId {
   if (/wave|greet|bow|nod|shake|gesture|beckon|kiss|acknowledg|dismiss|happy hand|angry gesture/.test(n)) {
     return "gesture";
   }
-  if (/walk|run|jump|idle|crawl|climb|fly|flying|float|locomotion/.test(n)) return "locomotion";
+  if (/walk|run|jump|idle|crawl|climb|fly|flying|float|swim|locomotion/.test(n)) return "locomotion";
   if (/kick|punch|stab|block|gun|attack|dagger|ninja|slash|fight|combat/.test(n)) return "action";
   if (/golf|fish|sport|throw|catch|basket|soccer|tennis|baseball/.test(n)) return "sport";
   if (/pose|kneel|lay|lying|crouch|stand|look|sitting|lean/.test(n)) return "pose";
@@ -546,9 +549,20 @@ function vrmaFeedUrl(): string | null {
   return tellusAssetLibraryUrl("/api/assets/vrma");
 }
 
+// A synthetic <model>:vrma row describes an export, never a downloadable
+// model ID. Keep a direct clip in preference to a generated version.
+export function motionAssetPath(id: string, explicit: string, existing: boolean): string | null {
+  if (!id.endsWith(":vrma")) return id ? assetDownloadUrl(id) : explicit.startsWith("https://") ? explicit : null;
+  const source = id.slice(0, -5);
+  if (existing || !/^[a-zA-Z0-9_-]+$/.test(source) || explicit !== `/api/export/${source}?format=vrma`) return null;
+  return tellusAssetLibraryUrl(`/api/assets/export/${source}?format=vrma`);
+}
+
 /** Fetch + cache the VRMA catalogue. Always resolves (never rejects): the built-in clips are the
  * floor, store clips merge on top, and a fetch failure just leaves the floor in place. */
 export function loadVrmaCatalog(): Promise<Map<string, VrmaCatalogEntry>> {
+  // A view mounted before configuration loads must not cache the built-ins forever.
+  if (!vrmaFeedUrl()) return Promise.resolve(builtinVrmaCatalog());
   if (vrmaCatalogPromise) return vrmaCatalogPromise;
   vrmaCatalogPromise = (async () => {
     const catalog = builtinVrmaCatalog();
@@ -583,11 +597,7 @@ export function loadVrmaCatalog(): Promise<Map<string, VrmaCatalogEntry>> {
             : typeof c.download_url === "string"
               ? c.download_url
               : "";
-        const url = id
-          ? assetDownloadUrl(id)
-          : explicit.startsWith("http")
-            ? explicit
-            : "";
+        const url = motionAssetPath(id, explicit, catalog.has(name.toLowerCase()));
         if (!url) continue;
         catalog.set(name.toLowerCase(), {
           name,
@@ -722,7 +732,7 @@ export abstract class LocomotionAvatarRig implements AvatarRig {
   protected constructor(root: THREE.Group, mixer: THREE.AnimationMixer) {
     this.root = root;
     this.mixer = mixer;
-    this.actions = { idle: undefined, walk: undefined, jump: undefined, wave: undefined };
+    this.actions = { idle: undefined, walk: undefined, jump: undefined, wave: undefined, swim: undefined, float: undefined };
     this.mixer.addEventListener("finished", this.onEmoteFinished);
   }
 
@@ -740,6 +750,8 @@ export abstract class LocomotionAvatarRig implements AvatarRig {
     }
     const prev = this.mountedAction ?? (this.current ? this.actions[this.current] : undefined);
     next.reset();
+    next.setLoop(THREE.LoopRepeat, Infinity);
+    next.clampWhenFinished = false;
     next.setEffectiveWeight(1);
     if (fadeSec > 0 && prev) {
       prev.fadeOut(fadeSec);
@@ -751,6 +763,22 @@ export abstract class LocomotionAvatarRig implements AvatarRig {
     this.current = name;
   }
 
+  protected swimming = false;
+  protected movementClip(): RigClipName {
+    if (this.swimming) {
+      if (!this.walking && this.actions.float) return "float";
+      if (this.actions.swim) return "swim";
+      if (this.actions.float) return "float";
+    }
+    return this.walking ? "walk" : "idle";
+  }
+
+  setSwimming(swimming: boolean): void {
+    if (this.disposed || swimming === this.swimming) return;
+    this.swimming = swimming;
+    if (!this.airborne && !this.mounted) this.play(this.movementClip());
+  }
+
   setMoving(speed: number): void {
     if (this.disposed) return;
     // Light smoothing + enter/exit hysteresis so frame jitter / presence cadence can't flicker.
@@ -760,7 +788,7 @@ export abstract class LocomotionAvatarRig implements AvatarRig {
       ? this.smoothedSpeed > WALK_EXIT_SPEED
       : this.smoothedSpeed > WALK_ENTER_SPEED;
     if (!this.airborne && !this.mounted && this.walking !== wasWalking) {
-      this.play(this.walking ? "walk" : "idle");
+      this.play(this.movementClip());
     }
   }
 
@@ -790,7 +818,7 @@ export abstract class LocomotionAvatarRig implements AvatarRig {
     if (!this.emoteAction) {
       this.current = undefined;
       if (this.airborne) this.enterAirborne();
-      else this.play(this.walking ? "walk" : "idle", 0.18);
+      else this.play(this.movementClip(), 0.18);
     }
   }
 
@@ -854,7 +882,7 @@ export abstract class LocomotionAvatarRig implements AvatarRig {
     if (this.mounted && this.mountedAction) {
       this.mountedAction.reset().setLoop(THREE.LoopRepeat, Infinity).fadeIn(0.2).play();
     } else if (this.airborne) this.enterAirborne();
-    else this.play(this.walking ? "walk" : "idle", 0.2);
+    else this.play(this.movementClip(), 0.2);
   };
 
   notePresenceUpdate(x: number, y: number, z: number, nowMs: number): void {
@@ -927,7 +955,7 @@ export abstract class LocomotionAvatarRig implements AvatarRig {
     const walk = this.actions.walk;
     if (walk) walk.paused = false;
     // Land into whatever locomotion currently calls for.
-    this.play(this.walking ? "walk" : "idle", 0.15);
+    this.play(this.movementClip(), 0.15);
   }
 }
 
@@ -978,6 +1006,34 @@ class VrmAvatarRig extends LocomotionAvatarRig {
   // play immediately via the base. An unknown name is loaded from the VRMA catalogue, retargeted onto
   // this VRM, cached, then played — so the first use has a small load delay and every use after is
   // instant (the VRMA binary is also shared across avatars via vrmaCache).
+  override setSwimming(swimming: boolean): void {
+    if (this.disposed || swimming === this.swimming) return;
+    super.setSwimming(swimming);
+    if (!swimming) return;
+    // Stream only for a swimmer. A late load may populate the cache but must
+    // never put someone who reached land or mounted a boat back into a swim.
+    for (const [slot, name] of [["swim", "Swimming"], ["float", "Floating"]] as const) {
+      if (this.actions[slot] || this.loadingEmotes.has(slot)) continue;
+      this.loadingEmotes.add(slot);
+      void (async () => {
+        try {
+          const entry = await resolveVrmaCatalogEntry(name);
+          if (!entry || this.disposed || animationMetadataHasBlockingIssue(entry.metadata)) return;
+          const animation = await loadVrmaAnimation(entry.url, this.rendererIsWebGPU);
+          if (this.disposed) return;
+          const clip = createMountedVrmAnimationClip(animation, this.vrm);
+          clip.name = name;
+          this.actions[slot] = this.mixer.clipAction(clip);
+          if (this.swimming && !this.mounted && !this.airborne) this.play(this.movementClip());
+        } catch {
+          // A missing motion leaves locomotion usable.
+        } finally {
+          this.loadingEmotes.delete(slot);
+        }
+      })();
+    }
+  }
+
   override setMounted(mounted: boolean): void {
     super.setMounted(mounted);
     if (mounted && !this.hasMountedAction()) this.playEmote("Sitting");

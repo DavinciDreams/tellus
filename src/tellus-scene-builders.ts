@@ -1568,7 +1568,11 @@ export async function loadGeneratedModel(
     if (procedural) {
       procedural.name = `procedural-${thing.id}`;
       const fittedProc = fitModelToHeight(procedural, assetTargetHeight(thing));
-      fittedProc.userData = { ...fittedProc.userData, tellusId: thing.id, kind: thing.kind };
+      fittedProc.userData = {
+        ...fittedProc.userData, tellusId: thing.id, kind: thing.kind,
+        sharedProcedural: procedural.userData.sharedProcedural,
+        batchableArchetype: procedural.userData.batchableArchetype,
+      };
       applyThingRotation(fittedProc, thing);
       if (isFreeMovingVehicle(thing)) {
         fittedProc.position.set(thing.position.x, thing.position.y, thing.position.z);

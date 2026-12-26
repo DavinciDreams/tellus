@@ -1,3 +1,4 @@
+import { nearShore, wadingFloor } from "./tellus-shore";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -108,6 +109,7 @@ import {
   AVATAR_SCALE_MIN,
   clampAvatarScale,
   emoteClipNamesByCategorySync,
+  loadVrmaCatalog,
   getAvatarUserScale,
   recommendedEmoteClipNamesSync,
   restoreProceduralAvatar,
@@ -1450,41 +1452,29 @@ function createTellusWorld(
       z: clamp(z, chunkedWorldBounds.minZ + 1, chunkedWorldBounds.maxZ - 1),
     };
   };
-  const isChunkedWaterPoint = (x: number, z: number): boolean => {
-    if (!supportsChunkedWater) return false;
-    if (waterFeatureContains(x, z, 0.5)) return true;
-    const height = chunkRenderer?.sampleHeight(x, z) ?? largeWorldBaseHeight(x, z);
-    if (!Number.isFinite(height)) return false;
-    return height <= SEA_LEVEL + 0.45 || largeWorldTerrainKind(x, z, height) === "water";
+  const waterLineAt = (x: number, z: number) =>
+    usesSimulatedPondWater && waterFeatureContains(x, z) ? waterFeatureLevel() : SEA_LEVEL;
+  const shoreSample = (x: number, z: number) => {
+    if (!supportsChunkedWater || interiorObject) return null;
+    const floor = chunkRenderer?.walkHeight(x, z);
+    return floor == null ? null : { floor, level: waterLineAt(x, z) };
   };
-  const chunkedWaterSurfaceY = (x: number, z: number): number =>
-    waterFeatureContains(x, z, 0.5) ? waterFeatureLevel() + 0.12 : SEA_LEVEL + 0.14;
+  const isChunkedWaterPoint = (x: number, z: number): boolean => {
+    const sample = shoreSample(x, z);
+    return !!sample && sample.floor < sample.level - 0.04;
+  };
+  const chunkedWaterSurfaceY = (x: number, z: number) => waterLineAt(x, z) + 0.14;
   const chunkedWaterVehiclePosition = (x: number, z: number, fallback?: Vec3): Vec3 => {
-    const clamped = clampChunkedPoint(x, z);
-    if (waterFeatureContains(clamped.x, clamped.z, 0.5)) {
-      return { x: clamped.x, y: chunkedWaterSurfaceY(clamped.x, clamped.z), z: clamped.z };
-    }
-    if (isChunkedWaterPoint(clamped.x, clamped.z)) {
-      return { x: clamped.x, y: chunkedWaterSurfaceY(clamped.x, clamped.z), z: clamped.z };
-    }
-    const searchOrigin = fallback ?? visitorPosition;
-    const origin = clampChunkedPoint(searchOrigin.x, searchOrigin.z);
-    const golden = Math.PI * (3 - Math.sqrt(5));
-    for (let ring = 0; ring < 18; ring++) {
-      const radius = 8 + ring * 10;
-      const samples = 18 + ring * 2;
-      for (let i = 0; i < samples; i++) {
-        const angle = i * golden + ring * 0.37;
-        const candidate = clampChunkedPoint(
-          origin.x + Math.cos(angle) * radius,
-          origin.z + Math.sin(angle) * radius,
-        );
-        if (isChunkedWaterPoint(candidate.x, candidate.z)) {
-          return { x: candidate.x, y: chunkedWaterSurfaceY(candidate.x, candidate.z), z: candidate.z };
-        }
-      }
-    }
-    return fallback ? { ...fallback } : { x: clamped.x, y: chunkedWaterSurfaceY(clamped.x, clamped.z), z: clamped.z };
+    const point = clampChunkedPoint(x, z);
+    if (fallback && !isChunkedWaterPoint(point.x, point.z)) return { ...fallback };
+    return { ...point, y: chunkedWaterSurfaceY(point.x, point.z) };
+  };
+  const playerFloor = (x: number, z: number, y: number, scale: number) =>
+    interiorObject || !showsWorldWaterSurface ? y : wadingFloor(y, waterLineAt(x, z), scale);
+  const inDeepWater = (x: number, z: number, scale: number) => {
+    if (interiorObject || !showsWorldWaterSurface) return false;
+    const floor = isChunked ? chunkRenderer?.walkHeight(x, z) : groundHeightAt(x, z);
+    return floor != null && playerFloor(x, z, floor, scale) > floor;
   };
   const waterVehiclePositionForCurrentWorld = (x: number, z: number, fallback?: Vec3): Vec3 => {
     if (!isChunked) return waterVehiclePosition(x, z, fallback);
@@ -4161,13 +4151,14 @@ function createTellusWorld(
   };
 
   const sampleMapPoint = (x: number, z: number): { height: number; kind: TerrainKind; loaded: boolean } => {
-    if (waterFeatureContains(x, z, 0)) {
+    if (usesSimulatedPondWater && waterFeatureContains(x, z, 0)) {
       return { height: waterFeatureLevel(), kind: "water", loaded: true };
     }
     if (isChunked) {
       const height = chunkRenderer?.sampleHeight(x, z);
       if (height != null && Number.isFinite(height)) {
-        const kind = largeWorldTerrainKind(x, z);
+        const kind = supportsChunkedWater && height < waterLineAt(x, z)
+          ? "water" : largeWorldTerrainKind(x, z, height);
         return { height, kind, loaded: true };
       }
       return {
@@ -4607,6 +4598,9 @@ function createTellusWorld(
         remote.position.z,
         remote.position,
       );
+      if (!remote.mountedThingId) {
+        position.y = playerFloor(position.x, position.z, position.y, remoteScale ?? 1);
+      }
       mesh.position.set(position.x, position.y, position.z);
       mesh.userData.lastSeenAt = remote.lastSeenAt;
       if (remote.mountedThingId) nextRemoteRideUpdate = 0;
@@ -4741,6 +4735,7 @@ function createTellusWorld(
       allNames.find((name) => name === raw) ??
       allNames.find((name) => name.toLowerCase() === raw.toLowerCase());
     if (exact && !preferIntent) return exact;
+    if (/^swim(ming)?$/i.test(raw)) return allNames.find(n => /^swimming$/i.test(n)) ?? "Swimming";
     if (!intent) return raw;
     const candidates = avatarClipNamesForIntent(intent);
     const matched = selectAnimationClipByIntent(
@@ -5441,7 +5436,7 @@ function createTellusWorld(
     return Array.isArray(anims) && anims.length > 0;
   };
 
-  // A thing is a *candidate* for folding if its loaded static GLB is mounted (sharedGltf + matching
+  // A thing is a *candidate* for folding if a static GLB or simple procedural archetype is mounted (matching
   // loadedModelUrl) and it isn't animated. Selection/duplicate-count gating is applied separately.
   const isInstanceCandidate = (thing: GeneratedThing): boolean => {
     if (thing.id === sailingThingId) return false;
@@ -5451,7 +5446,7 @@ function createTellusWorld(
     const mesh = generatedMeshes.get(thing.id);
     if (!mesh) return false;
     if (mesh.userData.loadedModelUrl !== thing.modelUrl) return false;
-    if (!mesh.userData.sharedGltf) return false;
+    if (!mesh.userData.sharedGltf && !mesh.userData.batchableArchetype) return false;
     if (mesh.userData.generatingSwirl) return false;
     if (isThingAnimated(thing)) return false;
     return true;
@@ -7231,7 +7226,7 @@ function createTellusWorld(
         : groundRelativeOffset(normalized.verticalOffset);
       existing.vehicleMode = normalized.vehicleMode ?? existing.vehicleMode;
       existing.hasAnimations = normalized.hasAnimations ?? existing.hasAnimations;
-      if (vehicleMode(existing) === "water" && existing.verticalOffset !== undefined) {
+      if (vehicleMode(existing) === "water" && existing.verticalOffset !== undefined && (!isChunked || isChunkedWaterPoint(existing.position.x, existing.position.z))) {
         const surface = waterVehiclePositionForCurrentWorld(existing.position.x, existing.position.z);
         existing.position.y = surface.y + clamp(existing.verticalOffset, -40, 40);
       }
@@ -7300,7 +7295,7 @@ function createTellusWorld(
       petTravel.remember();
       pendingGreetings.set(thing.id, performance.now());
     }
-    if (vehicleMode(thing) === "water" && thing.verticalOffset !== undefined) {
+    if (vehicleMode(thing) === "water" && thing.verticalOffset !== undefined && (!isChunked || isChunkedWaterPoint(thing.position.x, thing.position.z))) {
       const surface = waterVehiclePositionForCurrentWorld(thing.position.x, thing.position.z);
       thing.position.y = surface.y + clamp(thing.verticalOffset, -40, 40);
     }
@@ -8072,7 +8067,12 @@ function createTellusWorld(
   // null only when no sample resolves (async terrain not loaded yet).
   const groundGenerated = (id: string) => {
     const thing = thingById(id);
-    if (!thing) return;
+    if (!thing) return false;
+    if (supportsChunkedWater && !interiorObject) {
+      const dry = nearShore(thing.position, false, thingFootprint(thing)?.radius ?? 0, shoreSample);
+      if (!dry) return false;
+      thing.position = dry;
+    }
     thing.verticalOffset = 0;
     const groundY = footprintGroundY(thing);
     // Origin-anchored placement (see placeObjectAboveGround): put the asset's origin on the ground.
@@ -8090,6 +8090,7 @@ function createTellusWorld(
     publishGeneratedThing(thing);
     syncAnchoredPortalsForThing(thing);
     publish();
+    return true;
   };
 
   const deleteGenerated = (id: string) => {
@@ -8163,20 +8164,20 @@ function createTellusWorld(
 
   const moveGeneratedToWater = (id: string) => {
     const thing = thingById(id);
-    if (!thing) return;
-    const angle = Math.atan2(visitorPosition.z, visitorPosition.x) || 0.2;
-    const radius = Math.max(WORLD_RADIUS + 5, Math.hypot(thing.position.x, thing.position.z));
-    const waterPosition = waterVehiclePositionForCurrentWorld(
-      Math.cos(angle) * radius,
-      Math.sin(angle) * radius,
-      thing.position,
-    );
-    const waterSurface = waterVehiclePositionForCurrentWorld(waterPosition.x, waterPosition.z);
-    thing.position = positionAtGroundRelativeOffset(
-      waterPosition,
-      waterSurface.y,
-      thing.verticalOffset,
-    );
+    if (!thing || interiorObject) return false;
+    if (isChunked) {
+      if (!supportsChunkedWater) return false;
+      const offset = groundRelativeOffset(thing.verticalOffset);
+      const wet = nearShore(thing.position, true, thingFootprint(thing)?.radius ?? 0, shoreSample, -offset);
+      if (!wet) return false;
+      thing.position = positionAtGroundRelativeOffset(wet, wet.y, offset);
+    } else {
+      const angle = Math.atan2(thing.position.z, thing.position.x) || 0.2;
+      const radius = Math.max(WORLD_RADIUS + 5, Math.hypot(thing.position.x, thing.position.z));
+      const wet = waterVehiclePosition(Math.cos(angle) * radius, Math.sin(angle) * radius);
+      if (waterBlockedByLand(wet)) return false;
+      thing.position = positionAtGroundRelativeOffset(wet, wet.y, thing.verticalOffset);
+    }
     if (sailingThingId === id) {
       visitorPosition = riderPositionForThing(thing);
     }
@@ -8184,12 +8185,14 @@ function createTellusWorld(
     publishGeneratedThing(thing);
     syncAnchoredPortalsForThing(thing);
     publish();
+    return true;
   };
 
   const boardGenerated = (id: string) => {
     const thing = thingById(id);
     const mode = thing ? vehicleMode(thing) : null;
-    if (!thing || !mode) return;
+    if (!thing || !mode) return false;
+    if (mode === "water" && waterVehicleNeedsRelocation(thing.position) && !moveGeneratedToWater(id)) return false;
     const previousSelectedId = selectedThingId;
     sailingThingId = id;
     selectedThingId = undefined;
@@ -8199,9 +8202,7 @@ function createTellusWorld(
     reevaluateInstancingForSelection(previousSelectedId, selectedThingId);
     updateSelectionIndicator();
     syncTransformControls();
-    if (mode === "water" && waterVehicleNeedsRelocation(thing.position)) {
-      moveGeneratedToWater(id);
-    } else if (mode === "air") {
+    if (mode === "air") {
       if (!hasAuthoredGroundRelativeOffset(thing.verticalOffset)) {
         thing.verticalOffset = DEFAULT_AIR_GROUND_RELATIVE_OFFSET;
       }
@@ -8228,6 +8229,7 @@ function createTellusWorld(
       text: `boarded ${thing.kind}: ${thing.prompt}`,
     });
     publish();
+    return true;
   };
 
   const chunkedWaterVehicleDisembarkPosition = (boat: GeneratedThing): Vec3 | null => {
@@ -8242,9 +8244,8 @@ function createTellusWorld(
     ].filter(Number.isFinite);
     const tryCandidate = (x: number, z: number): Vec3 | null => {
       const candidate = clampChunkedPoint(x, z);
-      if (isChunkedWaterPoint(candidate.x, candidate.z)) return null;
-      const height = groundHeightAt(candidate.x, candidate.z) ?? largeWorldBaseHeight(candidate.x, candidate.z);
-      if (!Number.isFinite(height)) return null;
+      const surface = shoreSample(candidate.x, candidate.z);
+      if (!surface || surface.floor < surface.level + 0.05) return null;
       return clearVisitorSpawnPosition(candidate.x, candidate.z);
     };
 
@@ -9647,6 +9648,7 @@ function createTellusWorld(
       }
     }
     const grounded = groundedPosition(pushed.x, pushed.z, visitorPosition);
+    grounded.y = playerFloor(grounded.x, grounded.z, grounded.y, localAvatarScale);
     if (playerAirborne) {
       playerVy -= 24 * delta;
       const ny = visitorPosition.y + playerVy * delta;
@@ -10518,6 +10520,8 @@ function createTellusWorld(
       localRig.setMounted(Boolean(sailingThingId));
       localRig.setMoving(Math.hypot(ldx, ldz) / delta);
       localRig.setAirborne(playerAirborne || flying);
+      localRig.setSwimming(!playerAirborne && !flying && !sailingThingId &&
+        inDeepWater(visitorPosition.x, visitorPosition.z, localAvatarScale));
     }
     lastLocalAvatarPos.x = visitorPosition.x;
     lastLocalAvatarPos.z = visitorPosition.z;
@@ -10533,6 +10537,8 @@ function createTellusWorld(
       tickAvatarScale(mesh, delta);
       if (!updateRiders) continue;
       const remote = remoteVisitors.get(id);
+      avatarRigs.get(id)?.setSwimming(!remote?.mountedThingId &&
+        inDeepWater(mesh.position.x, mesh.position.z, remote?.avatarScale ?? 1));
       if (!remote?.mountedThingId || !remote.position) continue;
       const seat = remoteRidePosition(remote, thingById(remote.mountedThingId), riderPositionForThing);
       const { x, y, z } = seat ?? groundedPosition(remote.position.x, remote.position.z, remote.position);
@@ -10627,7 +10633,8 @@ function createTellusWorld(
           // The seat pass handles grounding too when this mount is missing or stale.
           if (remoteVisitors.get(id)?.mountedThingId) continue;
           const y = chunkRenderer.walkHeight(peer.position.x, peer.position.z);
-          if (y !== null) peer.position.y = y;
+          if (y !== null) peer.position.y = playerFloor(peer.position.x, peer.position.z, y,
+            remoteVisitors.get(id)?.avatarScale ?? 1);
         }
       }
       procplantTerrainInvalidations.add(changedTerrainRegions, now);
@@ -10774,8 +10781,9 @@ function createTellusWorld(
     // mounts and interior floors. Classic islands retain their upward-only correction.
     if (!flying && !playerAirborne && !sailingThingId && !interiorObject) {
       const { x, y, z } = visitorPosition;
-      const floor = isChunked ? chunkRenderer?.walkHeight(x, z) ?? null
+      const rawFloor = isChunked ? chunkRenderer?.walkHeight(x, z) ?? null
         : groundedPosition(x, z, visitorPosition).y;
+      const floor = rawFloor === null ? null : playerFloor(x, z, rawFloor, localAvatarScale);
       const change = idleGroundChange(y, floor);
       if (change === "fall" && isChunked) {
         playerAirborne = true;
@@ -12289,8 +12297,8 @@ function createTellusWorld(
         }
         case "moveAssetToWater": {
           if (typeof a.targetId !== "string") return { ok: false, error: "moveAssetToWater requires a targetId" };
-          moveGeneratedToWater(a.targetId);
-          return { ok: true };
+          return moveGeneratedToWater(a.targetId) ? { ok: true }
+            : { ok: false, error: "No clear water nearby. Move closer to open water." };
         }
         case "mountAsset":
         case "boardAsset": {
@@ -12307,7 +12315,7 @@ function createTellusWorld(
           if (!thing) return { ok: false, error: "mountAsset target not found" };
           const mode = vehicleMode(thing);
           if (!mode) return { ok: false, error: "target is not mountable" };
-          boardGenerated(thing.id);
+          if (!boardGenerated(thing.id)) return { ok: false, error: "No clear water nearby." };
           return { ok: true, mountedThingId: sailingThingId, mode };
         }
         case "dismount":
@@ -12884,6 +12892,7 @@ function createTellusWorld(
       setLocalAvatarSelection(avatarId);
     },
     getAvatarSelection: () => localAvatarId,
+    playAvatarMotion: (name) => !!avatarRigs.get(visitorId) && playLocalEmote(name),
     setAvatarScale: (scale: number) => {
       const next = clampAvatarScale(scale);
       if (next === localAvatarScale) return;
@@ -13527,6 +13536,8 @@ function App(): React.ReactElement {
   const [runtimeConfigLoaded, setRuntimeConfigLoaded] = useState(false);
   const [avatarCatalog, setAvatarCatalog] = useState<readonly AvatarCatalogEntry[]>(() => avatarCatalogSync());
   const [avatarSelection, setAvatarSelection] = useState<string>(() => storedAvatarId());
+  const [motionNames, setMotionNames] = useState<string[]>([]);
+  const [motion, setMotion] = useState("");
   const [avatarCatalogLoading, setAvatarCatalogLoading] = useState(false);
   const [avatarVisibleCount, setAvatarVisibleCount] = useState(AVATAR_DRAWER_BATCH_SIZE);
   useEffect(() => subscribeAvatarCatalog(() => setAvatarCatalog(avatarCatalogSync())), []);
@@ -13537,6 +13548,12 @@ function App(): React.ReactElement {
     if (!runtimeConfigLoaded || !assetPanelOpen || assetPanelTab !== "avatar") return;
     let cancelled = false;
     setAvatarCatalogLoading(true);
+    void loadVrmaCatalog().then(entries => {
+      if (cancelled) return;
+      const names = Array.from(entries.values()).filter(entry =>
+        !animationMetadataHasBlockingIssue(entry.metadata)).map(entry => entry.name);
+      setMotionNames(names.sort((a, b) => a.localeCompare(b)));
+    });
     loadAvatarCatalog()
       .then((catalog) => {
         if (!cancelled) setAvatarCatalog(catalog);
@@ -16968,9 +16985,8 @@ function App(): React.ReactElement {
             if (portalTransfer.things.length > 0) {
               mountedWorld.importGeneratedThings(portalTransfer.things);
             }
-            if (portalTransfer.mountedThingId) {
-              mountedWorld.boardGenerated(portalTransfer.mountedThingId);
-            } else if (portalTransfer.arrival) {
+            if (portalTransfer.mountedThingId && mountedWorld.boardGenerated(portalTransfer.mountedThingId)) return;
+            if (portalTransfer.arrival) {
               mountedWorld.warpTo(portalTransfer.arrival.x, portalTransfer.arrival.z);
             }
           }, 650);
@@ -20437,7 +20453,8 @@ function App(): React.ReactElement {
                       worldRef.current?.disembark();
                       return;
                     }
-                    worldRef.current?.boardGenerated(activeSelectedThing.id);
+                    if (!worldRef.current?.boardGenerated(activeSelectedThing.id))
+                      showWorldNote("No clear water nearby. Move closer to open water.");
                   }}
                 >
                   {snapshot.sailingThingId === activeSelectedThing.id
@@ -20624,9 +20641,10 @@ function App(): React.ReactElement {
                 className="icon-button selected-water-button"
                 title="Move to water"
                 aria-label="Move asset to water"
-              onClick={() =>
-                worldRef.current?.moveGeneratedToWater(activeSelectedThing.id)
-              }
+              onClick={() => {
+                if (!worldRef.current?.moveGeneratedToWater(activeSelectedThing.id))
+                  showWorldNote("No clear water nearby. Move closer to open water.");
+              }}
             >
               <Waves size={17} />
             </button>
@@ -20635,9 +20653,10 @@ function App(): React.ReactElement {
                 className="icon-button"
                 title="Ground asset"
                 aria-label="Ground asset"
-                onClick={() =>
-                  worldRef.current?.groundGenerated(activeSelectedThing.id)
-                }
+                onClick={() => {
+                  if (!worldRef.current?.groundGenerated(activeSelectedThing.id))
+                    showWorldNote("No dry ground nearby. Move closer to land.");
+                }}
               >
                 <Mountain size={17} />
               </button>
@@ -20893,6 +20912,18 @@ function App(): React.ReactElement {
                       ? "loading store avatars"
                       : `${visibleAvatarCatalog.length}/${avatarCatalog.length} shown`}
                   </span>
+                </div>
+                <div className="asset-avatar-motion">
+                  <select aria-label="Avatar motion" value={motion}
+                    onChange={e => setMotion(e.currentTarget.value)}>
+                    <option value="">VRM motions ({motionNames.length})</option>
+                    {motionNames.map(name => (
+                      <option key={name} value={name}>{/^bow$/i.test(name) ? "Bow (elbow strike)" : name}</option>
+                    ))}
+                  </select>
+                  <button type="button" disabled={!motion} onClick={() => {
+                    if (!worldRef.current?.playAvatarMotion(motion)) showWorldNote("Choose a loaded VRM avatar first.");
+                  }}>Play</button>
                 </div>
                 <div className="asset-avatar-grid">
                   {visibleAvatarCatalog.map((entry) => (
