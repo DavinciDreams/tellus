@@ -10930,7 +10930,10 @@ function createTellusWorld(
 
   const handleKeyDown = (event: KeyboardEvent) => {
     if (isTextEditingTarget(event.target)) return;
-    if (event.target instanceof Element && event.target.closest(".world-right-hud button")) return;
+    if (
+      (event.key === " " || event.key.startsWith("Arrow")) &&
+      event.target instanceof Element && event.target.closest(".world-right-hud button")
+    ) return;
     if (event.key === "Escape" && wallDoorPlacement) {
       event.preventDefault();
       setInteriorWallDoorPlacement(null);
@@ -19569,6 +19572,7 @@ function App(): React.ReactElement {
                 <button
                   type="button"
                   className={mapActorList === "players" ? "active" : ""}
+                  aria-expanded={mapActorList === "players"}
                   onClick={(event) => {
                     event.stopPropagation();
                     setMapActorList((current) => current === "players" ? null : "players");
@@ -19580,6 +19584,7 @@ function App(): React.ReactElement {
                 <button
                   type="button"
                   className={mapActorList === "agents" ? "active" : ""}
+                  aria-expanded={mapActorList === "agents"}
                   onClick={(event) => {
                     event.stopPropagation();
                     setMapActorList((current) => current === "agents" ? null : "agents");
