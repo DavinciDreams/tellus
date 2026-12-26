@@ -412,7 +412,10 @@ export interface TellusWorldApi {
   scaleGenerated(id: string, multiplier: number): void;
   resetGeneratedScale(id: string): void;
   editGeneratedPose(id: string, pose: import("./tellus-asset-sizing").Pose): void;
-  fittedSize(id: string): import("./tellus-asset-sizing").Size | null;
+  inspectGenerated(id: string): {
+    thing: GeneratedThing;
+    measured: import("./tellus-asset-sizing").Size | null;
+  } | null;
   liftGenerated(id: string, amount: number): void;
   groundGenerated(id: string): void;
   deleteGenerated(id: string): void;

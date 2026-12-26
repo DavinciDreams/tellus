@@ -3944,7 +3944,9 @@ function createTellusWorld(
           Math.round(thing.position.x * 2),
           Math.round(thing.position.y * 2),
           Math.round(thing.position.z * 2),
-          Math.round((thing.rotationY ?? 0) * 20),
+          thing.id === s.selectedThingId
+            ? [thing.scale, thing.rotationX ?? 0, thing.rotationY, thing.rotationZ ?? 0].join(",")
+            : Math.round((thing.rotationY ?? 0) * 20),
           thing.petOwnerId ?? "",
         ].join(":"),
       )
@@ -12694,9 +12696,16 @@ function createTellusWorld(
     scaleGenerated,
     resetGeneratedScale,
     editGeneratedPose,
-    fittedSize: (id: string) => {
+    // Opening the inspector can precede the next throttled HUD snapshot.
+    // Read the pose and fitted dimensions from the same live selection.
+    inspectGenerated: (id: string) => {
+      const thing = thingById(id);
+      if (!thing || id !== selectedThingId) return null;
       const mesh = generatedMeshes.get(id);
-      return mesh ? fittedModelDimensions(mesh) : null;
+      return {
+        thing: { ...thing, position: { ...thing.position } },
+        measured: mesh ? fittedModelDimensions(mesh) : null,
+      };
     },
     liftGenerated,
     groundGenerated,
@@ -20510,9 +20519,10 @@ function App(): React.ReactElement {
                 <ArrowDown size={17} />
               </button>
             </div>
-            <button type="button" className="asset-inspect-open" onClick={() => setInspector({
-              thing: { ...activeSelectedThing }, measured: worldRef.current?.fittedSize(activeSelectedThing.id),
-            })}>Size &amp; rotation</button>
+            <button type="button" className="asset-inspect-open" onClick={() => {
+              const current = worldRef.current?.inspectGenerated(activeSelectedThing.id);
+              if (current) setInspector(current);
+            }}>Size &amp; rotation</button>
             <div className="selected-transform-stack" aria-label="Scale controls">
               <button
                 type="button"
