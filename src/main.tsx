@@ -235,6 +235,8 @@ import {
   type AssetReuseCandidate,
   type AssetSurfaceContext,
 } from "./tellus-asset-reuse";
+import { MapPlaceList } from "./MapPlaceList";
+import { bearing, relativeBearingDegrees, groupSpots, mapCenter, mapPlaces, spot, type MapPlace } from "./tellus-map-places";
 import { actorKindForVisitorId, friendlyVisitorName } from "./tellus-visitor-names";
 import {
   fetchPresenceForUsers,
@@ -3930,7 +3932,8 @@ function createTellusWorld(
     portals: worldPortals.map((p) => ({
       ...p,
       position: { ...p.position },
-      anchorOffset: p.anchorOffset ?? (p.anchorThingId ? portalAnchorOffsets.get(p.id) : undefined),
+      // Share the renderer’s resolved wall and anchor coordinates without changing the editor pose.
+      mapPosition: { ...portalDoorSurfacePose(p).position },
       target: { ...p.target },
     })),
     portalSwitch: pendingPortalSwitch ?? undefined,
@@ -3972,7 +3975,7 @@ function createTellusWorld(
       s.worldChat.length,
       s.worldChat[s.worldChat.length - 1]?.id ?? "",
       s.remoteVisitors.length,
-      s.portals?.length ?? 0,
+      JSON.stringify(s.portals ?? []),
       s.portalSwitch
         ? `${s.portalSwitch.toWorldId}:${s.portalSwitch.spawn?.x ?? 0}:${s.portalSwitch.spawn?.z ?? 0}`
         : "",
@@ -10927,6 +10930,10 @@ function createTellusWorld(
 
   const handleKeyDown = (event: KeyboardEvent) => {
     if (isTextEditingTarget(event.target)) return;
+    if (
+      (event.key === " " || event.key.startsWith("Arrow")) &&
+      event.target instanceof Element && event.target.closest(".world-right-hud button")
+    ) return;
     if (event.key === "Escape" && wallDoorPlacement) {
       event.preventDefault();
       setInteriorWallDoorPlacement(null);
@@ -16512,9 +16519,36 @@ function App(): React.ReactElement {
   // full portal editor stays closed unless the player clicks the door itself.
   const [doorPrompt, setDoorPrompt] = useState<{ portalId: string; label: string } | null>(null);
   const [mapActorList, setMapActorList] = useState<"items" | "players" | "agents" | null>(null);
-  // The actor you're currently homing in on. Drives the persistent on-screen marker so "where is my
-  // agent" stays answerable without reopening the map.
-  const [trackedActorId, setTrackedActorId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!mapActorList) return;
+    const closeMap = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setMapActorList(null);
+      document.querySelector<HTMLButtonElement>(".world-right-hud button[aria-expanded=true]")?.focus();
+    };
+    window.addEventListener("keydown", closeMap, true);
+    return () => window.removeEventListener("keydown", closeMap, true);
+  }, [mapActorList]);
+  // One tracking arrow, shared by actors and map places. Keep their identifiers separate.
+  const [trackedActorId, setTrackedActor] = useState<string | null>(null);
+  const [trackedPlaceKey, setTrackedPlaceKey] = useState<string | null>(null);
+  const [mapSpot, setMapSpot] = useState<string | null>(null);
+  const setTrackedActorId: typeof setTrackedActor = (next) => {
+    setTrackedPlaceKey(null);
+    setTrackedActor(next);
+  };
+  const trackPlace = (key: string | null) => {
+    setTrackedActor(null);
+    setTrackedPlaceKey(key);
+    setMapActorList(null);
+  };
+  useEffect(() => {
+    setTrackedPlaceKey(null);
+    setMapSpot(null);
+    setMapActorList(null);
+  }, [activeWorldId]);
   const worldMapCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const promptRef = useRef<HTMLTextAreaElement | null>(null);
   const createImageInputRef = useRef<HTMLInputElement | null>(null);
@@ -16979,7 +17013,7 @@ function App(): React.ReactElement {
   const chunkedMapCenter =
     chunkedMapDims
       ? snapshot.visitorPosition
-        ? { x: snapshot.visitorPosition.x, z: snapshot.visitorPosition.z }
+        ? mapCenter(snapshot.visitorPosition)
         : chunkedWorldCenter() ?? {
             x: (chunkedMapDims.w * CHUNK_SPAN) / 2,
             z: (chunkedMapDims.h * CHUNK_SPAN) / 2,
@@ -17011,9 +17045,11 @@ function App(): React.ReactElement {
   // that reflected nothing — wrong for chunked worlds especially). Samples live ground relief through the
   // SAME mapFracToWorld transform the markers use, so terrain and markers register exactly.
   // Repaint as the player crosses into a new ~48-unit cell so freshly-streamed chunk relief shows up.
-  const mapPlayerCell = snapshot.visitorPosition
-    ? `${Math.round(snapshot.visitorPosition.x / 48)}:${Math.round(snapshot.visitorPosition.z / 48)}`
-    : "";
+  const mapPlayerCell = chunkedMapCenter
+    ? `${chunkedMapCenter.x}:${chunkedMapCenter.z}`
+    : snapshot.visitorPosition
+      ? `${Math.round(snapshot.visitorPosition.x / 48)}:${Math.round(snapshot.visitorPosition.z / 48)}`
+      : "";
   useEffect(() => {
     if (!worldMapOpen) return;
     const canvas = worldMapCanvasRef.current;
@@ -17137,6 +17173,7 @@ function App(): React.ReactElement {
     return best && bestPx <= SNAP_PX ? best : null;
   };
   const handleWorldMapClick = (event: React.MouseEvent<HTMLElement>) => {
+    if (mapActorList) return;
     // Ignore clicks on the overlaid info panel / status badge — only the map plane warps.
     const target = event.target as HTMLElement;
     if (
@@ -17185,19 +17222,40 @@ function App(): React.ReactElement {
   const trackedActor = trackedActorId
     ? mapActors.find((actor) => actor.visitorId === trackedActorId) ?? null
     : null;
+  const places = useMemo(
+    () => mapPlaces(snapshot.generated, snapshot.portals ?? [], fallbackWorldDisplayName),
+    [snapshot.generated, snapshot.portals],
+  );
+  const placeGroups = useMemo(() => groupSpots(places), [places]);
+  const trackedPlace = trackedPlaceKey ? places.find(place => place.key === trackedPlaceKey) : undefined;
+  const goToPlace = (place: MapPlace) => {
+    if (place.item) worldRef.current?.goToGenerated(place.item.id);
+    else worldRef.current?.warpTo(place.position.x, place.position.z);
+    setMapActorList(null);
+  };
+  const nearestDoor = (() => {
+    const origin = snapshot.visitorPosition;
+    if (!origin) return;
+    let nearest: MapPlace | undefined;
+    let best = Infinity;
+    for (const place of places) {
+      if (place.item) break;
+      const distance = Math.hypot(place.position.x - origin.x, place.position.z - origin.z);
+      if (distance < best) { nearest = place; best = distance; }
+    }
+    return nearest;
+  })();
   const trackedInfo = (() => {
-    if (!trackedActor || !snapshot.visitorPosition) return null;
-    const dx = trackedActor.position.x - snapshot.visitorPosition.x;
-    const dz = trackedActor.position.z - snapshot.visitorPosition.z;
+    const target = trackedPlace ?? trackedActor;
+    if (!target || !snapshot.visitorPosition) return null;
+    const dx = target.position.x - snapshot.visitorPosition.x;
+    const dz = target.position.z - snapshot.visitorPosition.z;
     const distance = Math.hypot(dx, dz);
-    // World forward is (sin yaw, cos yaw); atan2 in the same frame yields the relative bearing.
-    const bearing = Math.atan2(dx, dz) - (snapshot.visitorYaw ?? 0);
-    const normalized = Math.atan2(Math.sin(bearing), Math.cos(bearing));
     return {
-      name: actorName(trackedActor),
+      name: trackedPlace?.name ?? (trackedActor ? actorName(trackedActor) : ""),
       distance,
       // Screen rotation: 0 rad points up (ahead), positive turns clockwise.
-      rotationDeg: (normalized * 180) / Math.PI,
+      rotationDeg: relativeBearingDegrees(dx, dz, snapshot.visitorYaw ?? 0),
       arrived: distance <= 6,
     };
   })();
@@ -17924,6 +17982,7 @@ function App(): React.ReactElement {
     }
     if (snapshot.generated.length === 0) {
       setWorldMapOpen(true);
+      setMapSpot(null);
       setMapActorList("items");
       return;
     }
@@ -19475,15 +19534,76 @@ function App(): React.ReactElement {
           </div>
         )}
         {worldMapOpen && (
-          <aside className="world-right-hud" aria-label="World systems">
+          <aside className={`world-right-hud${mapActorList ? " has-map-list" : ""}`} aria-label="World systems">
+            <section className="world-info-panel mini" aria-label="World info">
+              <select
+                className="world-map-title-select"
+                aria-label="Map world"
+                title="Switch world"
+                value={activeWorldId ?? ""}
+                onClick={(event) => event.stopPropagation()}
+                onChange={(event) => {
+                  event.stopPropagation();
+                  switchWorld(event.target.value);
+                }}
+              >
+                {!activeWorldId && <option value="">main</option>}
+                {worlds.map((worldId) => (
+                  <option key={worldId} value={worldId}>
+                    {worldOptionLabel(worldId)}
+                  </option>
+                ))}
+              </select>
+              <div className="world-info-stats">
+                <button
+                  type="button"
+                  className={mapActorList === "items" ? "active" : ""}
+                  aria-expanded={mapActorList === "items"}
+                  title="Find doors, landmarks, animals and rides"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    setMapSpot(null);
+                    setMapActorList((current) => current === "items" ? null : "items");
+                  }}
+                >
+                  <span className="world-info-label"><Box size={10} /> Places</span>
+                  <span className="world-info-value">{places.length}</span>
+                </button>
+                <button
+                  type="button"
+                  className={mapActorList === "players" ? "active" : ""}
+                  aria-expanded={mapActorList === "players"}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    setMapActorList((current) => current === "players" ? null : "players");
+                  }}
+                >
+                  <span className="world-info-label"><UsersRound size={10} /> Players</span>
+                  <span className="world-info-value">{playerList.length}</span>
+                </button>
+                <button
+                  type="button"
+                  className={mapActorList === "agents" ? "active" : ""}
+                  aria-expanded={mapActorList === "agents"}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    setMapActorList((current) => current === "agents" ? null : "agents");
+                  }}
+                >
+                  <span className="world-info-label"><Bot size={10} /> Agents</span>
+                  <span className="world-info-value">{remoteAgents.length}</span>
+                </button>
+              </div>
+            </section>
             <section
               className="world-map"
-              aria-label="World map — click to warp"
-              title="Click to warp here"
-              style={{ cursor: "crosshair" }}
+              aria-label={mapActorList ? "Map directory" : "World map — click to warp"}
+              title={mapActorList ? undefined : "Click to warp here"}
+              style={{ cursor: mapActorList ? "default" : "crosshair" }}
               onClick={handleWorldMapClick}
             >
               <canvas ref={worldMapCanvasRef} className="world-map-terrain" aria-hidden="true" />
+              <span className="map-north" aria-hidden="true">↑ N</span>
               {snapshot.visitorPosition && snapshot.visitorYaw !== undefined && (() => {
                 // View cone: from the player marker, along the facing yaw, reaching the view distance —
                 // shows which way you're looking and how far you can see. forward = (sin yaw, cos yaw) in
@@ -19549,68 +19669,39 @@ function App(): React.ReactElement {
                   />
                 ) : null;
               })}
-              {(snapshot.portals ?? []).map((portal) => {
-                const anchoredThing = portal.anchorThingId
-                  ? snapshot.generated.find((thing) => thing.id === portal.anchorThingId)
-                  : undefined;
-                const position = anchoredThing
-                  ? (() => {
-                      const offset = portal.anchorOffset ?? {
-                        x: portal.position.x - anchoredThing.position.x,
-                        y: portal.position.y - anchoredThing.position.y,
-                        z: portal.position.z - anchoredThing.position.z,
-                      };
-                      const anchorYaw = portal.anchorOffset ? anchoredThing.rotationY ?? 0 : 0;
-                      const cos = Math.cos(anchorYaw);
-                      const sin = Math.sin(anchorYaw);
-                      return {
-                        x: anchoredThing.position.x + offset.x * cos - offset.z * sin,
-                        y: anchoredThing.position.y + offset.y,
-                        z: anchoredThing.position.z + offset.x * sin + offset.z * cos,
-                      };
-                    })()
-                  : portal.position;
+              {placeGroups.map(group => {
+                const place = group[0];
+                const { key, position, name, item } = place;
+                // The directory still lists distant places. Clamping them to the edge makes false piles.
+                if (mapFracX(position.x) < 0 || mapFracX(position.x) > 1 ||
+                    mapFracZ(position.z) < 0 || mapFracZ(position.z) > 1) return null;
+                const stacked = group.length > 1;
+                const title = stacked ? `Show ${group.length} places at ${Math.round(position.x)}, ${Math.round(position.z)}`
+                  : `Go to ${name}`;
                 return (
                   <button
+                    key={key}
                     type="button"
-                    key={portal.id}
-                    className="map-marker portal"
-                    style={mapPointStyle(position)}
-                    title={portal.label || `Portal to ${worldDisplayName(portal.target.worldId)}`}
-                    aria-label={portal.label || `Portal to ${worldDisplayName(portal.target.worldId)}`}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      worldRef.current?.warpTo(position.x, position.z);
-                    }}
-                  />
-                );
-              })}
-              {snapshot.generated.map((thing) => {
-                const isAnimatedThing = (worldRef.current?.getGeneratedClipNames(thing.id) ?? []).length > 0;
-                return (
-                  <button
-                    type="button"
-                    key={thing.id}
                     className={[
                       "map-marker",
-                      "asset",
-                      isAnimatedThing ? "animated" : "",
-                      thing.id === selectedThing?.id ? "selected" : "",
-                      thing.generationStatus === "queued" ||
-                      thing.generationStatus === "generating"
-                        ? "pending"
-                        : "",
-                    ]
-                      .filter(Boolean)
-                      .join(" ")}
-                    style={mapPointStyle(thing.position)}
-                    title={`${thing.kind}: ${thing.prompt}`}
-                    aria-label={`Go to ${thing.kind}: ${thing.prompt}`}
-                    onClick={(event) => {
+                      stacked ? "stack" : item ? "asset" : "portal",
+                      item && !stacked && (worldRef.current?.getGeneratedClipNames(item.id) ?? []).length > 0 ? "animated" : "",
+                      group.some(row => row.item && row.item.id === selectedThing?.id) ? "selected" : "",
+                      group.some(row => row.key === trackedPlaceKey) ? "tracked" : "",
+                      ["queued", "generating"].includes(item?.generationStatus ?? "") ? "pending" : "",
+                    ].filter(Boolean).join(" ")}
+                    style={mapPointStyle(position)}
+                    title={title}
+                    aria-label={title}
+                    onClick={event => {
                       event.stopPropagation();
-                      worldRef.current?.goToGenerated(thing.id);
+                      if (!stacked) return goToPlace(place);
+                      setMapSpot(spot(position));
+                      setMapActorList("items");
                     }}
-                  />
+                  >
+                    {stacked ? group.length : null}
+                  </button>
                 );
               })}
               {pendingGenerated.length > 0 && (
@@ -19618,65 +19709,23 @@ function App(): React.ReactElement {
                   {pendingGenerated.length} building
                 </span>
               )}
-              <section className="world-info-panel mini" aria-label="World info">
-                <select
-                  className="world-map-title-select"
-                  aria-label="Map world"
-                  title="Switch world"
-                  value={activeWorldId ?? ""}
-                  onClick={(event) => event.stopPropagation()}
-                  onChange={(event) => {
-                    event.stopPropagation();
-                    switchWorld(event.target.value);
-                  }}
-                >
-                  {!activeWorldId && <option value="">main</option>}
-                  {worlds.map((worldId) => (
-                    <option key={worldId} value={worldId}>
-                      {worldOptionLabel(worldId)}
-                    </option>
-                  ))}
-                </select>
-                <div className="world-info-stats">
-                  <button
-                    type="button"
-                    className={mapActorList === "items" ? "active" : ""}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      setMapActorList((current) => current === "items" ? null : "items");
-                    }}
-                  >
-                    <span className="world-info-label"><Box size={10} /> Items</span>
-                    <span className="world-info-value">{snapshot.generated.length}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={mapActorList === "players" ? "active" : ""}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      setMapActorList((current) => current === "players" ? null : "players");
-                    }}
-                  >
-                    <span className="world-info-label"><UsersRound size={10} /> Players</span>
-                    <span className="world-info-value">{playerList.length}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={mapActorList === "agents" ? "active" : ""}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      setMapActorList((current) => current === "agents" ? null : "agents");
-                    }}
-                  >
-                    <span className="world-info-label"><Bot size={10} /> Agents</span>
-                    <span className="world-info-value">{remoteAgents.length}</span>
-                  </button>
-                </div>
-              </section>
               {mapActorList && (
-                <section className="world-map-actor-list" aria-label={`${mapActorList} in world`}>
+                <section className={`world-map-actor-list ${mapActorList}`} aria-label={`${mapActorList === "items" ? "Places" : mapActorList} in world`}>
                   {mapActorList === "items" && (
-                    <>
+                    <MapPlaceList
+                      key={mapSpot ?? "all"}
+                      places={places}
+                      origin={snapshot.visitorPosition}
+                      atSpot={mapSpot}
+                      clearSpot={() => setMapSpot(null)}
+                      tracked={trackedPlaceKey}
+                      track={trackPlace}
+                      go={goToPlace}
+                      select={id => {
+                        worldRef.current?.selectGenerated(id);
+                        setMapActorList(null);
+                      }}
+                    >
                       <div className="world-map-actor-row utility">
                         <span>{snapshot.generated.length} items</span>
                         <button
@@ -19688,37 +19737,11 @@ function App(): React.ReactElement {
                           disabled={cleanupBusy}
                           title="Remove world objects whose models are no longer available"
                         >
-                          Clean
+                          Check for missing models
                         </button>
                       </div>
                       {cleanupNote && <p>{cleanupNote}</p>}
-                      {snapshot.generated.length === 0 && <p>No items visible.</p>}
-                      {snapshot.generated.map((thing) => (
-                        <div key={thing.id} className="world-map-actor-row">
-                          <span title={thing.prompt}>
-                            {thing.prompt.slice(0, 28)}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              worldRef.current?.goToGenerated(thing.id);
-                            }}
-                          >
-                            Go to
-                          </button>
-                          <button
-                            type="button"
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              worldRef.current?.selectGenerated(thing.id);
-                            }}
-                          >
-                            Select
-                          </button>
-                        </div>
-                      ))}
-                    </>
+                    </MapPlaceList>
                   )}
                   {mapActorList !== "items" && (mapActorList === "players" ? playerList : remoteAgents).length === 0 && (
                     <p>No {mapActorList} visible.</p>
@@ -19762,6 +19785,7 @@ function App(): React.ReactElement {
                           onClick={(event) => {
                             event.stopPropagation();
                             if (visitor.visitorId !== "local-player") {
+                              setMapActorList(null);
                               openDirectChatFor(visitor);
                             }
                           }}
@@ -19787,6 +19811,19 @@ function App(): React.ReactElement {
               const locationText = `${worldDisplayName(currentWorldId)} · ${cell}(${wx}, ${wz})`;
               return (
                 <div className="world-map-action-bar" aria-label="Map actions">
+                  {nearestDoor && !mapActorList && (
+                    <button
+                      type="button"
+                      className="map-signpost"
+                      title={`Track ${nearestDoor.name} on foot`}
+                      aria-label={`Track ${nearestDoor.name} · ${bearing(pos, nearestDoor.position)}`}
+                      aria-pressed={trackedPlaceKey === nearestDoor.key}
+                      onClick={() => trackPlace(trackedPlaceKey === nearestDoor.key ? null : nearestDoor.key)}
+                    >
+                      <span>◇ {nearestDoor.name}</span>
+                      <b>{bearing(pos, nearestDoor.position)}</b>
+                    </button>
+                  )}
                   <button
                     type="button"
                     title="Copy a link to your world location"
@@ -19828,7 +19865,8 @@ function App(): React.ReactElement {
               className="tracked-target-goto"
               title={`Travel to ${trackedInfo.name}`}
               onClick={() => {
-                if (trackedActor) worldRef.current?.warpTo(trackedActor.position.x, trackedActor.position.z);
+                if (trackedPlace) goToPlace(trackedPlace);
+                else if (trackedActor) worldRef.current?.warpTo(trackedActor.position.x, trackedActor.position.z);
               }}
             >
               Go
