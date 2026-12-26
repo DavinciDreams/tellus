@@ -12091,6 +12091,9 @@ function createTellusWorld(
             ok: true,
             prompt,
             contexts: preferredContexts,
+            ...(suggestions.length === 0
+              ? { hint: "Try a shorter object name, a broader category, or fewer context filters. For a simple shape, try listProceduralAssets." }
+              : {}),
             suggestions: suggestions.map((model) => ({
               id: model.id,
               name: model.name,
@@ -13403,7 +13406,12 @@ function App(): React.ReactElement {
   // The selected tab is the only source of truth for the audience.
   const [chatTab, setChatTab] = useState<WorldChatChannel | "agent">("world");
   const worldChatChannel = chatTab === "agent" ? null : chatTab;
-  const [worldChatInput, setWorldChatInput] = useState("");
+  // Keep drafts local and scoped to their audience. Never carry a DM into World.
+  const [chatDrafts, setChatDrafts] = useState<Partial<Record<WorldChatChannel, string>>>({});
+  const worldChatInput = worldChatChannel ? chatDrafts[worldChatChannel] ?? "" : "";
+  const setWorldChatInput = (value: string) => {
+    if (worldChatChannel) setChatDrafts(previous => ({ ...previous, [worldChatChannel]: value }));
+  };
   const chatLogRef = useRef<HTMLDivElement>(null);
   const followChat = useRef(true);
   const pendingChatSend = useRef<symbol | null>(null);
@@ -17364,10 +17372,14 @@ function App(): React.ReactElement {
     agentMergedKeysRef.current.clear();
   }, [account?.accountId]);
 
+  React.useLayoutEffect(() => { setChatDrafts({}); }, [account?.accountId, currentWorldId]);
+  React.useLayoutEffect(() => {
+    setChatDrafts(previous => previous.dm ? { ...previous, dm: "" } : previous);
+  }, [worldChatDmTarget]);
+
   // A completion from an old destination may not append or clear text in a new one.
   React.useLayoutEffect(() => {
     pendingChatSend.current = null;
-    setWorldChatInput("");
     setDirectMessageThread([]);
     setDirectMessageThreadStatus("idle");
     setDirectMessageNotice(null);
@@ -17789,7 +17801,6 @@ function App(): React.ReactElement {
       ),
     });
     setChatTab("dm");
-    setWorldChatInput("");
     setDirectMessageNotice(null);
   };
   const selectDirectMessageThread = (thread: DirectMessageThreadSummary) => {
@@ -17803,7 +17814,6 @@ function App(): React.ReactElement {
       durable: true,
     });
     setChatTab("dm");
-    setWorldChatInput("");
     setDirectMessageNotice(null);
   };
   const openDirectChatFor = (visitor: { visitorId: string; name?: string; position?: Vec3 }) => {
@@ -17821,7 +17831,6 @@ function App(): React.ReactElement {
     setWorldChatOpen(true);
     setChatTab("dm");
     setWorldChatDmTarget(target);
-    setWorldChatInput("");
   };
   const finiteContactPosition = (contact: OnlineContact): Vec3 | undefined => {
     const position = contact.position;
@@ -17930,7 +17939,10 @@ function App(): React.ReactElement {
       }
     }
   };
+  const worldChatInputLimit = worldChatChannel === "dm" && worldChatDmTarget?.durable ? 2000 : 800;
+  const worldChatDraftTooLong = worldChatInput.length > worldChatInputLimit;
   const sendWorldChatMessage = () => {
+    if (worldChatDraftTooLong) return;
     if (!worldChatChannel || pendingChatSend.current || !sessionMatchesAccount(account?.accountId)) return;
     if (worldChatChannel === "dm" && !validChatTarget(worldChatDmTarget, currentWorldId)) return;
     if (worldChatChannel === "dm" && worldChatDmTarget?.durable) {
@@ -18467,7 +18479,8 @@ function App(): React.ReactElement {
               aria-label={worldChatChannel === "dm" ? "Direct message" :
                 worldChatChannel === "nearby" ? "Nearby message" : "World message"}
               value={worldChatInput}
-              maxLength={worldChatChannel === "dm" && worldChatDmTarget?.durable ? 2000 : 800}
+              aria-describedby="mini-chat-count"
+              aria-invalid={worldChatDraftTooLong || undefined}
               rows={2}
               disabled={(worldChatChannel === "dm" && !worldChatDmTarget) || directMessageSending || (worldChatChannel === "dm" && worldChatDmTarget?.durable && directMessagesStatus === "unavailable")}
               placeholder={
@@ -18492,11 +18505,15 @@ function App(): React.ReactElement {
               <button
                 type="button"
                 className="mini-chat-submit"
-                disabled={!worldChatInput.trim() || (worldChatChannel === "dm" && !worldChatDmTarget) || directMessageSending || (worldChatChannel === "dm" && worldChatDmTarget?.durable && directMessagesStatus === "unavailable")}
+                disabled={worldChatDraftTooLong || !worldChatInput.trim() || (worldChatChannel === "dm" && !worldChatDmTarget) || directMessageSending || (worldChatChannel === "dm" && worldChatDmTarget?.durable && directMessagesStatus === "unavailable")}
                 onClick={sendWorldChatMessage}
               >
                 {directMessageSending ? "Sending..." : "Send"}
               </button>
+              <small id="mini-chat-count" className="mini-chat-count">
+                {worldChatInput.length}/{worldChatInputLimit}
+                {worldChatDraftTooLong && " · Shorten before sending"}
+              </small>
               <div className="mini-chat-call-controls" aria-label="Voice and video controls">
                 <button
                   type="button"
