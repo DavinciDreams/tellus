@@ -37,6 +37,8 @@ export interface TellusTerrainState {
 }
 
 export interface WorldPresence {
+  /** Shared by server-managed riders. Older peers omit this field. */
+  mountedThingId?: string | null;
   visitorId: string;
   name?: string;
   position?: Vec3;

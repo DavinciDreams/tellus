@@ -4,6 +4,7 @@ import {
   defaultScaleForRealisticKind,
   inferAssetVehicleMode,
   normalizeWorldThingAssetIdentity,
+  remoteRidePosition,
   seatPositionForWorldThing,
   STANDARD_HUMANOID_HEIGHT,
   worldThingVehicleMode,
@@ -185,5 +186,28 @@ describe("world object runtime profile", () => {
     );
     expect(profile.placementMode).toBe("elevated");
     expect(profile.hasManualGroundOffset).toBe(true);
+  });
+});
+
+describe("remote ride presence", () => {
+  it.each(["Saddled horse", "Sailboat", "Truck", "Hot air balloon"])("uses the rider seat for %s", (prompt) => {
+    const mount = thing({ prompt, kind: prompt.includes("horse") ? "animal" : "object", rotationY: Math.PI / 2 });
+    const seat = (t: GeneratedThing) => seatPositionForWorldThing(t, buildWorldThingRuntimeProfile(t, { mounted: true }));
+    const rider = { position: mount.position, mountedThingId: mount.id };
+    expect(remoteRidePosition(rider, mount, seat)).toEqual(seat(mount));
+    expect(seat(mount).y).toBeGreaterThan(mount.position.y);
+    expect(remoteRidePosition({ ...rider, mountedThingId: null }, mount, seat)).toBeUndefined();
+  });
+  it("ignores missing, stale or unfinished mounts and legacy unmounted peers", () => {
+    const mount = thing({});
+    const rider = { position: mount.position, mountedThingId: mount.id };
+    const unexpected = () => { throw new Error("Unexpected seat lookup"); };
+    remoteRidePosition(rider, undefined, unexpected);
+    remoteRidePosition(rider, thing({ id: "other" }), unexpected);
+    remoteRidePosition({ position: mount.position }, mount, unexpected);
+    remoteRidePosition(rider, thing({ position: { x: 8, y: 0, z: 3 } }), unexpected);
+    for (const generationStatus of ["queued", "generating", "failed"] as const) {
+      remoteRidePosition(rider, thing({ generationStatus }), unexpected);
+    }
   });
 });
