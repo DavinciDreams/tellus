@@ -179,6 +179,12 @@ describe("Tellus terrain defaults", () => {
     expect(airPosition(3073, 3072)).toEqual({ x: 3073, y: 17, z: 3072 });
   });
 
+  it("retains the flight limit for flat interiors without chunk dimensions", () => {
+    setChunkedWorldChunks(null);
+    setChunkedFlatGround(0);
+    expect(airPosition(9000, 0).x).toBeCloseTo(OCEAN_RADIUS - 14);
+  });
+
   it("samples the clamped rectangular world and preserves the classic flight boundary", () => {
     expect(airPosition(9000, 0).x).toBeCloseTo(OCEAN_RADIUS - 14);
     setChunkedWorldChunks({ w: 4, h: 8 });
