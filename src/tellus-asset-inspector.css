@@ -1,0 +1,47 @@
+.asset-inspector {
+  width: min(440px, calc(100vw - 24px));
+  max-height: calc(100dvh - 24px);
+  margin: auto;
+  padding: 16px;
+  overflow: auto;
+  box-sizing: border-box;
+  background: #10261f;
+  color: #f1f6ea;
+  border: 1px solid #52675c;
+  border-radius: 16px;
+  font: 14px/1.4 system-ui, sans-serif;
+  pointer-events: auto;
+  color-scheme: dark;
+}
+.asset-inspector::backdrop { background: #03161099; }
+.asset-inspector form { display: grid; gap: 10px; }
+.asset-inspector h2 { font-size: 18px; line-height: 1.22; margin: 0; overflow-wrap: anywhere; }
+.asset-inspector header, .asset-inspector footer, .asset-size-line, .asset-angle {
+  display: flex; align-items: center; gap: 5px; flex-wrap: wrap;
+}
+.asset-inspector header { justify-content: space-between; color: #bbe5c4; }
+.asset-inspector footer { justify-content: flex-end; margin-top: 5px; }
+.asset-inspector footer button:first-child { margin-right: auto; }
+.asset-inspector button, .asset-inspector input, .asset-inspect-open {
+  padding: 6px 9px; font: 13px system-ui, sans-serif; color: #ecf5ee;
+  background: #203d33; border: 1px solid #547165; border-radius: 8px;
+  min-height: 34px; box-sizing: border-box;
+}
+.asset-inspector button, .asset-inspect-open { cursor: pointer; }
+.asset-inspector :is(button, input):focus-visible, .asset-inspect-open:focus-visible { outline: 2px solid #edc680; }
+.asset-inspector button:hover, .asset-inspect-open:hover { background: #315647; }
+.asset-inspector button[type=submit] { background: #bbe5c4; color: #143123; font-weight: 600; }
+.asset-inspector button:disabled { opacity: .45; cursor: default; }
+.asset-inspector label { display: flex; align-items: center; gap: 6px; margin-right: auto; font-size: 13px; }
+.asset-inspector input { width: 82px; padding: 5px; background: #091c17; }
+.asset-inspector small { color: #c1d7c9; display: block; font-size: 12px; }
+.asset-measure { background: #091e18; padding: 10px; border-radius: 10px; }
+.asset-measure b { font-size: 18px; font-variant-numeric: tabular-nums; }
+.asset-preview { display: grid; place-items: center; background: radial-gradient(#46695a, #1d392f); border-radius: 9px; }
+.asset-preview canvas { width: 100%; height: auto; }
+.asset-preview img { max-width: 100%; max-height: 168px; object-fit: contain; }
+@media(max-width: 410px) {
+  .asset-inspector { padding: 12px; }
+  .asset-inspector button { padding: 5px; }
+  .asset-inspector input { width: 66px; }
+}

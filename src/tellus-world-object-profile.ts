@@ -146,6 +146,7 @@ export function worldThingVehicleMode(
   }
   if (
     hasVehicleTerm(waterMountTerms) ||
+    /\b(galleon|schooner|yacht|ferry|trawler|frigate|kayak)\b/.test(lower) ||
     lower.includes("boat") ||
     lower.includes("ship") ||
     lower.includes("sail") ||

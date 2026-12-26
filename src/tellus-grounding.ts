@@ -36,3 +36,11 @@ export function groundRelativeOffsetFromSurface(positionY: number, surfaceY: num
   if (!Number.isFinite(positionY) || !Number.isFinite(surfaceY)) return 0;
   return groundRelativeOffset(positionY - surfaceY);
 }
+
+// An idle walker does not run movement physics. Restart gravity if the streamed surface drops.
+export function idleGroundChange(y: number, floor: number | null): "rise" | "settle" | "fall" | null {
+  if (floor === null || !Number.isFinite(floor) || !Number.isFinite(y)) return null;
+  if (floor > y + 0.05) return "rise";
+  if (floor < y - 1.6) return "fall";
+  return floor < y - 0.05 ? "settle" : null;
+}
