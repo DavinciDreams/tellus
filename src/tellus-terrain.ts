@@ -29,6 +29,8 @@ import {
   PENDING_GENERATION_FALLBACK_MS,
   POND_CENTER,
   TERRAIN_VERTEX_COUNT,
+  CHUNK_SPAN,
+  getChunkedWorldChunks,
   setChunkedWorldChunks,
   setChunkedWorldPaintKinds,
   setClassicPondShape,
@@ -968,6 +970,14 @@ export function isFreeMovingVehicle(thing: GeneratedThing): boolean {
 export const DEFAULT_AIR_GROUND_RELATIVE_OFFSET = 12;
 
 export function airPosition(x: number, z: number): Vec3 {
+  // Chunked worlds use a rectangle starting at (0, 0). The legacy ocean
+  // radius would pull every mount near Main's centre several km west.
+  const dims = getChunkedWorldChunks();
+  if (chunkedFlatGround !== null && dims) {
+    const nx = clamp(x, 1, dims.w * CHUNK_SPAN - 1);
+    const nz = clamp(z, 1, dims.h * CHUNK_SPAN - 1);
+    return { x: nx, y: chunkedGroundY(nx, nz) + DEFAULT_AIR_GROUND_RELATIVE_OFFSET, z: nz };
+  }
   const radius = Math.hypot(x, z);
   const maxRadius = OCEAN_RADIUS - 14;
   const scale = radius > maxRadius ? maxRadius / radius : 1;
