@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import {
   DEFAULT_AIR_GROUND_RELATIVE_OFFSET,
+  airPosition,
   applyWorldTerrainTemplate,
   baseTerrainHeight,
   groundHeightAt,
@@ -14,6 +15,7 @@ import {
   terrainKind,
   waterVehiclePosition,
 } from "./tellus-terrain";
+import { OCEAN_RADIUS, setChunkedWorldChunks } from "./tellus-constants";
 import type { GeneratedThing } from "./tellus-types";
 
 function sampleHeights(radius = 48): number[] {
@@ -77,6 +79,7 @@ describe("Tellus terrain defaults", () => {
     applyWorldTerrainTemplate("tellus");
     setChunkedHeightProvider(null);
     setChunkedFlatGround(null);
+    setChunkedWorldChunks(null);
   });
 
   it("adds varied procedural relief to the default island", () => {
@@ -165,6 +168,24 @@ describe("Tellus terrain defaults", () => {
 
     expect(raised.y).toBeCloseTo(surfaceY + 2);
     expect(lowered.y).toBeCloseTo(surfaceY - 2);
+  });
+
+  it("keeps a Pegasus over Main on boarding and while flying", () => {
+    setChunkedWorldChunks({ w: 64, h: 64 });
+    setChunkedFlatGround(0);
+    setChunkedHeightProvider(() => 5);
+    const mount = { ...airMountAt(17), prompt: "White Pegasus", verticalOffset: 12 };
+    expect(movedVehiclePosition(mount, 3072, 3072)).toEqual({ x: 3072, y: 17, z: 3072 });
+    expect(airPosition(3073, 3072)).toEqual({ x: 3073, y: 17, z: 3072 });
+  });
+
+  it("samples the clamped rectangular world and preserves the classic flight boundary", () => {
+    expect(airPosition(9000, 0).x).toBeCloseTo(OCEAN_RADIUS - 14);
+    setChunkedWorldChunks({ w: 4, h: 8 });
+    setChunkedFlatGround(0);
+    setChunkedHeightProvider((x, z) => x === 383 && z === 1 ? 7 : 0);
+    expect(airPosition(500, -2)).toEqual({ x: 383, y: 19, z: 1 });
+    expect(airPosition(-2, 999)).toEqual({ x: 1, y: 12, z: 767 });
   });
 
   it("keeps air mounts at their authoritative ground-relative height", () => {
