@@ -2,6 +2,21 @@ import { describe, expect, it } from "vitest";
 import { ShadowUpdatePolicy } from "./tellus-shadow-update-policy";
 
 describe("ShadowUpdatePolicy", () => {
+  it("limits moving mount updates and captures the stop and idle pose even under a fixed sun", () => {
+    const policy = new ShadowUpdatePolicy();
+    const draw = (nowMs: number, mountMoving: boolean, mountId?: string) =>
+      policy.next({ enabled: true, mode: "day", phase: 0.25, nowMs, mountId, mountMoving }).reason;
+    expect(draw(0, false)).toBe("initial");
+    expect(draw(10, true, "horse")).toBe("mount");
+    expect(draw(40, true, "horse")).toBeNull();
+    expect(draw(110, true, "horse")).toBe("mount");
+    expect(draw(120, false, "horse")).toBe("mount");
+    expect(draw(260, false, "horse")).toBeNull();
+    expect(draw(320, false, "horse")).toBe("mount");
+    expect(draw(850, false, "horse")).toBeNull();
+    expect(draw(900, false)).toBe("mount");
+  });
+
   it("renders once and then caches shadows in a fixed world", () => {
     const policy = new ShadowUpdatePolicy({ reconcileIntervalMs: 5_000 });
 

@@ -684,6 +684,10 @@ function createOceanReflectionLayer(
     renderReflection.apply(this, args);
   };
   reflection.userData.tellusReflectionState = reflectionState;
+  reflection.userData.setReflectionRate = (hz: number) => {
+    reflection.visible = hz > 0;
+    reflectionState.minIntervalMs = hz ? 1000 / Math.min(captureHz, hz) : Infinity;
+  };
   reflection.userData.disposeReflector = () => reflection.getRenderTarget().dispose();
   reflection.position.z = 0.018;
   reflection.renderOrder = -3;
@@ -1122,6 +1126,18 @@ export function createBackdropWaterMaterial(settings?: Partial<WaterSettings>): 
   material.depthWrite = false;
   material.side = THREE.DoubleSide;
   material.userData.tellusReflectorTarget = reflectionSampler.target;
+  // Remove the reflection node from the render graph when disabled. Throttling
+  // alone would leave the last captured frame frozen on the water.
+  const withReflection = material.backdropNode;
+  const withoutReflection = depthEffect.mix(viewportSharedTexture(), tintedRefraction);
+  reflectionSampler.target.userData.setReflectionRate = (hz: number) => {
+    reflectionState.minIntervalMs = hz ? 1000 / hz : Infinity;
+    const backdrop = hz ? withReflection : withoutReflection;
+    if (material.backdropNode !== backdrop) {
+      material.backdropNode = backdrop;
+      material.needsUpdate = true;
+    }
+  };
   return material;
 }
 
@@ -1212,8 +1228,11 @@ export function fittedModelDimensions(model: THREE.Object3D): FittedModelDimensi
   };
 }
 
-export function fitModelToHeight(model: THREE.Object3D, targetHeight: number): THREE.Object3D {
-  const bounds = measureModelBounds(model);
+export function fitModelToHeight(
+  model: THREE.Object3D,
+  targetHeight: number,
+  bounds = measureModelBounds(model),
+): THREE.Object3D {
   const size = bounds.getSize(new THREE.Vector3());
   const center = bounds.getCenter(new THREE.Vector3());
   const scale = size.y > 0 ? targetHeight / size.y : 1;
@@ -1294,6 +1313,11 @@ export const generatedGltfCache = new Map<
   Promise<{ scene: THREE.Object3D; animations: THREE.AnimationClip[] }>
 >();
 
+// A fresh skeleton clone has the source's rest pose. Pay for the precise skinning-aware
+// vertex walk once per parsed GLB, including when several placements finish loading together.
+// Key by source identity so retries, asset replacements and different LODs cannot reuse stale bounds.
+const generatedRestBounds = new WeakMap<THREE.Object3D, THREE.Box3>();
+
 // Initial world loads fire dozens of GLB parses at once; KTX2 worker transcodes under that
 // contention intermittently fail (models render untextured). Gate concurrency to keep startup smooth
 // and transcodes reliable.
@@ -1315,7 +1339,7 @@ const releaseGlbSlot = () => {
 
 export async function loadGeneratedGltfObject(
   url: string,
-): Promise<{ model: THREE.Object3D; animations: THREE.AnimationClip[] }> {
+): Promise<{ model: THREE.Object3D; animations: THREE.AnimationClip[]; bounds: THREE.Box3 }> {
   let cached = generatedGltfCache.get(url);
   if (!cached) {
     const holder: { promise?: Promise<{ scene: THREE.Object3D; animations: THREE.AnimationClip[] }> } = {};
@@ -1347,7 +1371,13 @@ export async function loadGeneratedGltfObject(
     generatedGltfCache.set(url, cached);
   }
   const { scene, animations } = await cached;
-  return { model: skeletonClone(scene), animations };
+  const model = skeletonClone(scene);
+  let bounds = generatedRestBounds.get(scene);
+  if (!bounds) {
+    bounds = measureModelBounds(model);
+    generatedRestBounds.set(scene, bounds);
+  }
+  return { model, animations, bounds: bounds.clone() };
 }
 
 export function prepareSkyboxModel(
@@ -1574,7 +1604,7 @@ export async function loadGeneratedModel(
   } catch (error) {
     console.warn("VRM object load failed; falling back to the plain GLB path", error);
   }
-  const { model, animations } = await loadGeneratedGltfObject(url);
+  const { model, animations, bounds } = await loadGeneratedGltfObject(url);
   model.name = `pixel3d-${thing.id}`;
   if (
     thing.assetStoreModelId &&
@@ -1582,7 +1612,7 @@ export async function loadGeneratedModel(
   ) {
     forceOpaqueFoliageMaterials(model);
   }
-  const fitted = fitModelToHeight(model, assetTargetHeight(thing));
+  const fitted = fitModelToHeight(model, assetTargetHeight(thing), bounds);
   fitted.userData = { ...fitted.userData, tellusId: thing.id, kind: thing.kind, sharedGltf: true };
   if (animations.length > 0) {
     fitted.userData.animations = animations;

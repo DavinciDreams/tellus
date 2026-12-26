@@ -1,16 +1,57 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import * as THREE from "three";
 import type { GeneratedThing } from "./tellus-types";
 import {
   createGeneratedMesh,
   fitModelToHeight,
   fittedModelDimensions,
+  generatedGltfCache,
   generatedModelHasRuntimeAnimations,
   inferGeneratedKind,
+  loadGeneratedGltfObject,
   placeObjectAboveGround,
 } from "./tellus-scene-builders";
 
 describe("Tellus generated scene helpers", () => {
+  it("measures each loaded skinned scene once while keeping placements independent", async () => {
+    const geometry = new THREE.BoxGeometry(2, 4, 6);
+    const count = geometry.getAttribute("position").count;
+    const weights = new Float32Array(count * 4);
+    for (let i = 0; i < count; ++i) weights[i * 4] = 1;
+    geometry.setAttribute("skinIndex", new THREE.Uint16BufferAttribute(new Uint16Array(count * 4), 4));
+    geometry.setAttribute("skinWeight", new THREE.Float32BufferAttribute(weights, 4));
+    const mesh = new THREE.SkinnedMesh(geometry);
+    const bone = new THREE.Bone();
+    mesh.add(bone);
+    mesh.bind(new THREE.Skeleton([bone]));
+    bone.position.y = 3;
+    const scene = new THREE.Group().add(mesh);
+    const animations = [new THREE.AnimationClip("Idle", 1, [])];
+    const url = "fixture://skinned.glb";
+    const walk = vi.spyOn(THREE.SkinnedMesh.prototype, "getVertexPosition");
+    generatedGltfCache.set(url, Promise.resolve({ scene, animations }));
+    try {
+      const [a, b] = await Promise.all([loadGeneratedGltfObject(url), loadGeneratedGltfObject(url)]);
+      expect(a.bounds.min.y).toBe(1);
+      expect(b.bounds.max.y).toBe(5);
+      expect(a.animations).toEqual(animations);
+      expect(a.model.getObjectByProperty("isBone", true)).not.toBe(b.model.getObjectByProperty("isBone", true));
+      const fitted = fitModelToHeight(b.model, 8, b.bounds);
+      expect(fittedModelDimensions(fitted)).toEqual({ width: 4, height: 8, depth: 12 });
+      a.bounds.makeEmpty();
+      expect(b.bounds.isEmpty()).toBe(false);
+      expect((await loadGeneratedGltfObject(url)).bounds.min.y).toBe(1);
+      expect(walk).toHaveBeenCalledTimes(count);
+
+      const replacement = new THREE.Group().add(new THREE.Mesh(new THREE.BoxGeometry(2, 2, 2)));
+      generatedGltfCache.set(url, Promise.resolve({ scene: replacement, animations: [] }));
+      expect((await loadGeneratedGltfObject(url)).bounds.min.y).toBe(-1);
+    } finally {
+      generatedGltfCache.delete(url);
+      walk.mockRestore();
+    }
+  });
+
   it("classifies unicorn assets as animals", () => {
     expect(inferGeneratedKind("Stylized Fantasy Unicorn", "visitor")).toBe("animal");
   });

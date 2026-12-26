@@ -158,6 +158,8 @@ export default defineConfig(({ mode }) => {
             // Let Rollup keep the dynamically imported 3D Tiles graph lazy. Forcing
             // it into a manual chunk makes Vite conservatively preload that chunk.
             if (normalizedId.includes("/node_modules/3d-tiles-renderer/")) return undefined;
+            // Keep the on-demand bunker sign-in imports out of the shared entry.
+            if (/\/node_modules\/(nostr-tools|@noble|@scure)\//.test(normalizedId)) return undefined;
             if (normalizedId.includes("@dimforge/rapier3d-compat")) return "vendor-rapier";
             if (normalizedId.includes("@pixiv/three-vrm")) return "vendor-vrm";
             if (normalizedId.includes("/node_modules/three/")) return "vendor-three";

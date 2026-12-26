@@ -109,7 +109,7 @@ export interface ProcPlantVegetationOptions {
   densityMultiplier?: number;
   isExcluded?: (x: number, z: number, height: number) => boolean;
   viewMode?: () => "first" | "third";
-  fullDetailLod?: boolean;
+  fullDetailLod?: boolean | (() => boolean);
   shouldPauseBuild?: () => boolean;
   shouldDeferBuild?: () => boolean;
   shadowProxyBudget?: () => number;
@@ -1209,6 +1209,13 @@ export function createProcPlantVegetation(
   let horizonDrawCount = 0;
   let disposed = false;
   const active = new Map<string, ActiveChunk>();
+  // Only membership is quantized. Keep precise view and motion for build priorities, wind,
+  // impostors and shadow updates, including on frames where the same chunks remain in view.
+  const needed = new Map<string, ActiveChunk>();
+  let planCx: number | undefined;
+  let planCz: number | undefined;
+  let planRing: number | undefined;
+  let planOctant: number | null = null;
   const manualPlacements = new Map<string, ProcPlantManualPlacement>();
   const manualPlacementChunks = new Map<string, string>();
   const queued = new Set<string>();
@@ -1412,7 +1419,9 @@ export function createProcPlantVegetation(
     `${Math.floor(x / chunkSize)},${Math.floor(z / chunkSize)}`;
 
   const viewMode = () => options.viewMode?.() ?? "first";
-  const fullDetailLod = options.fullDetailLod ?? false;
+  const readFullDetail = () => typeof options.fullDetailLod === "function"
+    ? options.fullDetailLod() : options.fullDetailLod ?? false;
+  let fullDetailLod = readFullDetail();
 
   const activeMaxRing = () => {
     if (options.maxRing !== undefined) return maxRing;
@@ -1463,17 +1472,20 @@ export function createProcPlantVegetation(
     chunksEvicted++;
   };
 
+  const priorities = new Map<string, number>();
   const prioritizeRebuildQueue = (centerCx: number, centerCz: number) => {
+    if (rebuildQueue.length < 2) return;
     const context = viewPriorityContext();
-    rebuildQueue.sort((a, b) => {
-      const [ax, az] = a.split(",").map(Number);
-      const [bx, bz] = b.split(",").map(Number);
-      return vegetationChunkPriority(
-        ax, az, chunkSize, centerCx, centerCz, context, lastMoveDirX, lastMoveDirZ,
-      ) - vegetationChunkPriority(
-        bx, bz, chunkSize, centerCx, centerCz, context, lastMoveDirX, lastMoveDirZ,
-      );
-    });
+    priorities.clear();
+    for (const key of rebuildQueue) {
+      const chunk = active.get(key);
+      // Edits to unloaded manual placements can enqueue a key without an active chunk.
+      const [cx, cz] = chunk ? [chunk.cx, chunk.cz] : key.split(",").map(Number);
+      priorities.set(key, vegetationChunkPriority(
+        cx, cz, chunkSize, centerCx, centerCz, context, lastMoveDirX, lastMoveDirZ,
+      ));
+    }
+    rebuildQueue.sort((a, b) => priorities.get(a)! - priorities.get(b)!);
   };
 
   const rememberManualPlacement = (placement: ProcPlantManualPlacement) => {
@@ -2874,11 +2886,19 @@ export function createProcPlantVegetation(
     }
     const centerCx = lastCenterCx;
     const centerCz = lastCenterCz;
-    const needed = new Set<string>();
     const ringLimit = activeMaxRing();
+    const detail = readFullDetail();
+    if (detail !== fullDetailLod) {
+      fullDetailLod = detail;
+      planCx = undefined;
+      // Use the normal staggered refinement path. Prefetched trees can keep
+      // the same LOD number but use different geometry under this setting.
+      for (const chunk of active.values()) {
+        if (chunk.builtLod === 2) chunk.needsColdRefinement = true;
+      }
+    }
     const ensureNeededChunk = (cx: number, cz: number, lod: VegetationLod) => {
       const key = `${cx},${cz}`;
-      needed.add(key);
       let chunk = active.get(key);
       if (!chunk) {
         chunk = {
@@ -2916,40 +2936,44 @@ export function createProcPlantVegetation(
         active.set(key, chunk);
         root.add(chunk.group);
       }
-      chunk.lastNeededMs = nowMs;
+      needed.set(key, chunk);
       if (chunk.lod !== lod) chunk.lod = lod;
-      if (
-        chunk.rev !== terrainRev ||
-        chunk.styleRev !== PROCPLANT_RENDER_STYLE_REVISION
-      ) enqueue(key);
     };
-    for (let dz = -ringLimit; dz <= ringLimit; dz++) {
-      for (let dx = -ringLimit; dx <= ringLimit; dx++) {
-        const ring = Math.max(Math.abs(dx), Math.abs(dz));
-        ensureNeededChunk(centerCx + dx, centerCz + dz, lodForRing(ring));
-      }
-    }
-    if (camera) {
-      for (const { dx, dz } of vegetationSightlinePrefetchOffsets(
-        viewDirectionX,
-        viewDirectionZ,
-        ringLimit,
-      )) {
-        ensureNeededChunk(centerCx + dx, centerCz + dz, 2);
-      }
-      if (options.maxRing === undefined) {
-        for (const { dx, dz } of vegetationHorizonPrefetchOffsets(
-          viewDirectionX,
-          viewDirectionZ,
-          ringLimit,
-          PROC_TREE_HORIZON_MAX_RING,
-          PROC_TREE_HORIZON_CHUNKS_PER_RING,
-          centerCx,
-          centerCz,
-        )) {
-          ensureNeededChunk(centerCx + dx, centerCz + dz, 3);
+    // Both prefetch helpers already round to these eight directions. Cache one plan per
+    // renderer, including absolute chunk coordinates because the horizon hashes them.
+    const octant = camera ? Math.round(Math.atan2(viewDirectionZ, viewDirectionX) / (Math.PI / 4)) : null;
+    if (centerCx !== planCx || centerCz !== planCz || ringLimit !== planRing || octant !== planOctant) {
+      needed.clear();
+      planCx = centerCx;
+      planCz = centerCz;
+      planRing = ringLimit;
+      planOctant = octant;
+      for (let dz = -ringLimit; dz <= ringLimit; dz++) {
+        for (let dx = -ringLimit; dx <= ringLimit; dx++) {
+          const ring = Math.max(Math.abs(dx), Math.abs(dz));
+          ensureNeededChunk(centerCx + dx, centerCz + dz, lodForRing(ring));
         }
       }
+      if (camera) {
+        for (const { dx, dz } of vegetationSightlinePrefetchOffsets(viewDirectionX, viewDirectionZ, ringLimit)) {
+          ensureNeededChunk(centerCx + dx, centerCz + dz, 2);
+        }
+        if (options.maxRing === undefined) {
+          for (const { dx, dz } of vegetationHorizonPrefetchOffsets(
+            viewDirectionX, viewDirectionZ, ringLimit,
+            PROC_TREE_HORIZON_MAX_RING, PROC_TREE_HORIZON_CHUNKS_PER_RING,
+            centerCx, centerCz,
+          )) {
+            ensureNeededChunk(centerCx + dx, centerCz + dz, 3);
+          }
+        }
+      }
+    }
+    let neededHorizonCount = 0;
+    for (const chunk of needed.values()) {
+      chunk.lastNeededMs = nowMs;
+      if (chunk.rev !== terrainRev || chunk.styleRev !== PROCPLANT_RENDER_STYLE_REVISION) enqueue(chunk.key);
+      if (chunk.lod === 3 || chunk.builtLod === 3) neededHorizonCount++;
     }
     const retainedHorizonChunks: Array<[string, ActiveChunk]> = [];
     for (const [key, chunk] of active) {
@@ -2974,10 +2998,6 @@ export function createProcPlantVegetation(
       removeActiveChunk(key, chunk);
     }
 
-    const neededHorizonCount = [...needed].reduce((count, key) => {
-      const chunk = active.get(key);
-      return chunk?.lod === 3 || chunk?.builtLod === 3 ? count + 1 : count;
-    }, 0);
     const retainedHorizonBudget = Math.max(
       0,
       PROC_TREE_HORIZON_RETAINED_CHUNK_CAP - neededHorizonCount,
@@ -2989,7 +3009,6 @@ export function createProcPlantVegetation(
       const retained = retainedHorizonChunks[index];
       if (retained) removeActiveChunk(retained[0], retained[1]);
     }
-    prioritizeRebuildQueue(centerCx, centerCz);
     const movementIntentActive = options.shouldPauseBuild?.() ?? false;
     const stationary = !movementIntentActive && (chunksBuilt === 0 || nowMs - lastPlayerMovedAt > 650);
     // Ring changes do not invalidate visible vegetation while moving. The existing tree graph is
@@ -3031,6 +3050,8 @@ export function createProcPlantVegetation(
       maxUpdateMs = Math.max(maxUpdateMs, lastUpdateMs);
       return;
     }
+    // Many movement frames admit no builds. Rank only when we can consume the queue.
+    prioritizeRebuildQueue(centerCx, centerCz);
     const maxBuilds = stationary
       ? (fps < 28 ? LOW_FPS_BUILD_BUDGET + 1 : NORMAL_BUILD_BUDGET + 2)
       : 1;
@@ -3217,6 +3238,8 @@ export function createProcPlantVegetation(
       }
       for (const chunk of active.values()) disposeGroup(chunk.group);
       active.clear();
+      needed.clear();
+      priorities.clear();
       for (const child of [...horizonRoot.children]) {
         horizonRoot.remove(child);
         if (child instanceof THREE.InstancedMesh) child.dispose();
