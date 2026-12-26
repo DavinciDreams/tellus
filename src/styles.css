@@ -1165,16 +1165,17 @@ textarea::placeholder {
 .world-mini-chat {
   position: absolute;
   left: 20px;
-  bottom: 10px; /* flush to the bottom edge; the centered toolbar floats above (higher z-index) */
-  z-index: var(--z-rail);
-  display: grid;
-  grid-template-rows: auto auto auto minmax(0, 1fr) auto auto;
+  bottom: 72px;
+  z-index: var(--z-panel-raised);
+  display: flex;
+  flex-direction: column;
   gap: 7px;
   width: min(400px, calc(100vw - 40px));
   min-width: 220px;
   max-width: min(640px, calc(100vw - 40px));
-  min-height: 240px;
-  max-height: min(78dvh, calc(100dvh - 84px));
+  height: min(560px, 68dvh);
+  min-height: min(240px, calc(100dvh - 92px));
+  max-height: calc(100dvh - 92px);
   border: 1px solid var(--hud-border);
   background: rgb(12 38 33 / 88%);
   box-shadow: var(--hud-shadow), var(--hud-inset);
@@ -1182,6 +1183,19 @@ textarea::placeholder {
   pointer-events: auto;
   resize: both;
   overflow: auto;
+}
+
+.world-mini-chat > * { flex: none; min-width: 0; }
+.world-mini-chat > header > span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mini-chat-directory {
+  max-height: 32%;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
 }
 
 .world-mini-chat header,
@@ -1205,7 +1219,7 @@ textarea::placeholder {
 
 .mini-chat-tabs {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 4px;
 }
 
@@ -1530,14 +1544,19 @@ textarea::placeholder {
 
 .mini-chat-log {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  flex: 1 1 auto;
   align-content: start;
   gap: 6px;
   max-height: none;
-  min-height: 56px;
+  min-height: 38px;
+  overscroll-behavior: contain;
   overflow-y: auto;
 }
 
 .mini-chat-entry {
+  min-width: 0;
+  overflow-wrap: anywhere;
   border-left: 2px solid var(--hud-gold);
   background: rgb(0 0 0 / 22%);
   padding: 6px 7px;
@@ -1572,6 +1591,7 @@ textarea::placeholder {
 }
 
 .mini-chat-entry p {
+  white-space: pre-wrap;
   margin: 2px 0 0;
   color: var(--hud-text);
   font-size: 12px;
@@ -1588,6 +1608,7 @@ textarea::placeholder {
 
 .mini-chat-input {
   width: 100%;
+  box-sizing: border-box;
   resize: none;
   border: 1px solid var(--hud-border-soft);
   background: rgb(4 10 5 / 42%);
@@ -1599,19 +1620,31 @@ textarea::placeholder {
 }
 
 .mini-chat-input:focus {
-  border-color: var(--hud-border);
+  border-color: var(--hud-gold-bright);
+  box-shadow: 0 0 0 1px var(--hud-gold);
 }
 
 .mini-chat-actions {
   display: flex;
   align-items: stretch;
+  justify-content: space-between;
+  flex-wrap: wrap;
   gap: 7px;
 }
 
 .mini-chat-submit {
   width: 78px;
-  padding: 0;
+  min-height: 32px;
+  padding: 0 8px;
+  background: var(--hud-gold-bright);
+  color: #122b22;
+  font-weight: 700;
+  border: 0;
+  border-radius: 6px;
+  cursor: pointer;
 }
+
+.mini-chat-submit:disabled { opacity: 0.55; cursor: default; }
 
 .mini-chat-call-controls {
   display: grid;
@@ -1771,7 +1804,7 @@ textarea::placeholder {
    span from its row to the end so the dialog feed gets the flexible (1fr) height, not a stray
    auto row. grid-row 3/-1 = everything after header(1) + tabs(2). */
 .world-mini-chat > .agent-tab {
-  grid-row: 3 / -1;
+  flex: 1 1 auto;
   min-height: 0;
 }
 
@@ -6452,18 +6485,9 @@ button.terrain-scatter-tile {
   .world-mini-chat {
     left: 12px;
     bottom: 74px;
-    width: min(230px, calc(100vw - 24px));
-    max-height: 168px;
-    overflow: hidden;
-  }
-
-  .mini-chat-log {
-    max-height: 54px;
-  }
-
-  .mini-chat-input {
-    min-height: 34px;
-    max-height: 34px;
+    width: min(350px, calc(100vw - 24px));
+    max-height: calc(100dvh - 98px);
+    overflow: auto;
   }
 
   .world-prompt-card {
@@ -6583,7 +6607,7 @@ button.terrain-scatter-tile {
   }
 
   .world-mini-chat {
-    bottom: 74px !important;
+    bottom: 84px !important;
   }
 }
 
@@ -6878,7 +6902,7 @@ button.terrain-scatter-tile {
 }
 
 .world-mini-chat {
-  bottom: 72px;
+  bottom: 84px;
 }
 
 .world-menu-panel {
@@ -7000,10 +7024,10 @@ button.terrain-scatter-tile {
 
   .world-mini-chat {
     left: 8px !important;
-    bottom: 56px !important;
-    width: min(320px, calc(100vw - 16px)) !important;
+    bottom: 84px !important;
+    width: min(380px, calc(100vw - 16px)) !important;
     min-width: 0;
-    max-height: min(260px, calc(100dvh - 128px));
+    max-height: min(460px, calc(100dvh - 96px));
   }
 
   .selected-transform-hud {
