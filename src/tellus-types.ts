@@ -399,6 +399,7 @@ export interface TellusWorldApi {
       ownerUserId?: string;
       location?: GenerateRequest["location"];
       scale?: number;
+      pose?: import("./tellus-asset-sizing").Pose;
     },
   ): GeneratedThing;
   scatterProceduralAsset(archetypeId: string, count?: number): ProceduralAssetPlacement[];
@@ -410,6 +411,8 @@ export interface TellusWorldApi {
   rotateGenerated(id: string, radians: number, axis?: "x" | "y" | "z"): void;
   scaleGenerated(id: string, multiplier: number): void;
   resetGeneratedScale(id: string): void;
+  editGeneratedPose(id: string, pose: import("./tellus-asset-sizing").Pose): void;
+  fittedSize(id: string): import("./tellus-asset-sizing").Size | null;
   liftGenerated(id: string, amount: number): void;
   groundGenerated(id: string): void;
   deleteGenerated(id: string): void;

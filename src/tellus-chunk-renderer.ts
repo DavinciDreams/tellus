@@ -320,6 +320,8 @@ export interface ChunkRenderer {
    * with empty sculptOffsets samples 0 (flat base).
    */
   sampleHeight(worldX: number, worldZ: number): number | null;
+  /** Current visible triangle, including the active LOD, sculpt and terrain stamp. */
+  walkHeight(worldX: number, worldZ: number): number | null;
   samplePaint(worldX: number, worldZ: number): TerrainPaintKind | null;
   stats(): {
     active: number;
@@ -938,6 +940,29 @@ export function createChunkRenderer(
     return (a.heightMode === "absolute" ? 0 : largeWorldBaseHeight(worldX, worldZ)) + sculptOffset + moduleOffset;
   };
 
+  const walkHeight = (worldX: number, worldZ: number): number | null => {
+    if (disposed) return null;
+    const cx = Math.floor(worldX / CHUNK_SPAN);
+    const cz = Math.floor(worldZ / CHUNK_SPAN);
+    const chunk = active.get(key(cx, cz));
+    if (!chunk) return null;
+    const segments = chunk.lodSegments;
+    const gx = (worldX - cx * CHUNK_SPAN) * segments / CHUNK_SPAN;
+    const gz = (worldZ - cz * CHUNK_SPAN) * segments / CHUNK_SPAN;
+    const ix = Math.min(segments - 1, Math.floor(gx));
+    const iz = Math.min(segments - 1, Math.floor(gz));
+    const x = gx - ix, z = gz - iz;
+    const row = segments + 1, a = iz * row + ix;
+    const vertices = chunk.mesh.geometry.getAttribute("position");
+    // Match createChunkTerrainGeometry's a,c,b and b,c,d triangles. Bilinear interpolation
+    // would put the player off the visible face at a ridge or sculpted cliff.
+    const b = vertices.getY(a + 1), c = vertices.getY(a + row);
+    const h = x + z <= 1
+      ? vertices.getY(a) * (1 - x - z) + b * x + c * z
+      : vertices.getY(a + row + 1) * (x + z - 1) + b * (1 - z) + c * (1 - x);
+    return Number.isFinite(h) ? h : null;
+  };
+
   const samplePaint = (worldX: number, worldZ: number): TerrainPaintKind | null => {
     if (disposed) return null;
     const cx = Math.floor(worldX / CHUNK_SPAN);
@@ -1003,6 +1028,7 @@ export function createChunkRenderer(
     discardLocalPaint,
     flush,
     sampleHeight,
+    walkHeight,
     samplePaint,
     stats: () => ({
       active: active.size,

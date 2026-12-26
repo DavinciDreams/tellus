@@ -183,6 +183,7 @@ import { terrainSculptOffsets, setTerrainStateDirty, setInitialWorldGeneratedThi
 import {
   groundRelativeOffset,
   groundRelativeOffsetFromSurface,
+  idleGroundChange,
   hasAuthoredGroundRelativeOffset,
   positionAtGroundRelativeOffset,
 } from "./tellus-grounding";
@@ -295,6 +296,9 @@ import {
 } from "./tellus-world-options";
 import { validatedLegacyWorldCleanupIds } from "./tellus-world-cleanup";
 import { AssetTile, AvatarTile } from "./tellus-picker-tiles";
+import { AssetInspector, catalogThing } from "./tellus-asset-inspector";
+import type { Pose, Size } from "./tellus-asset-sizing";
+import "./tellus-asset-inspector.css";
 import { FirstRunCoach } from "./onboarding/FirstRunCoach";
 import { useDialogs, CommandPalette, Dock } from "./design-system";
 import type { CommandItem, DockItem } from "./design-system";
@@ -1951,7 +1955,7 @@ function createTellusWorld(
     })();
     if (savedRadius !== null) chunkRenderer.setLoadRadius(savedRadius);
     // Walk the sculpted chunk heightfield where chunks are loaded (flat base elsewhere).
-    setChunkedHeightProvider((x, z) => chunkRenderer!.sampleHeight(x, z));
+    setChunkedHeightProvider((x, z) => chunkRenderer!.walkHeight(x, z));
   }
   const pondWater = createPondWater({
     center: waterFeatureCenter,
@@ -7944,6 +7948,17 @@ function createTellusWorld(
     setGeneratedScale(thing, 1);
   };
 
+  const editGeneratedPose = (id: string, pose: Pose) => {
+    const thing = thingById(id);
+    if (!thing) return;
+    const mesh = generatedMeshes.get(id);
+    thing.rotationX = pose.rotationX;
+    thing.rotationY = pose.rotationY;
+    thing.rotationZ = pose.rotationZ;
+    if (mesh) applyThingRotation(mesh, thing);
+    setGeneratedScale(thing, pose.scale);
+  };
+
   const liftGenerated = (id: string, amount: number) => {
     const thing = thingById(id);
     if (!thing) return;
@@ -8633,6 +8648,7 @@ function createTellusWorld(
       ownerUserId?: string;
       location?: GenerateRequest["location"];
       scale?: number;
+      pose?: Pose;
     } = {},
   ): GeneratedThing => {
     const prompt = model.description?.trim() || model.name;
@@ -8695,8 +8711,10 @@ function createTellusWorld(
       creatorId,
       ownerUserId: opts.ownerUserId ?? (creatorId === "visitor" ? userId : undefined),
       position,
-      rotationY: 0,
-      scale: opts.scale ?? defaultScaleForRealisticKind(kind, prompt),
+      rotationX: opts.pose?.rotationX,
+      rotationY: opts.pose?.rotationY ?? 0,
+      rotationZ: opts.pose?.rotationZ,
+      scale: opts.pose?.scale ?? opts.scale ?? defaultScaleForRealisticKind(kind, prompt),
       color: kindColor(kind, prompt),
       verticalOffset: 0,
       assetStoreModelId,
@@ -10528,6 +10546,12 @@ function createTellusWorld(
         movingOnFoot ? (terrainOnlyActive ? 2 : 3) : 6,
       );
       const changedTerrainRegions = chunkRenderer.consumeChangedRegions();
+      if (changedTerrainRegions.length) {
+        for (const peer of remoteVisitorMeshes.values()) {
+          const y = chunkRenderer.walkHeight(peer.position.x, peer.position.z);
+          if (y !== null) peer.position.y = y;
+        }
+      }
       procplantTerrainInvalidations.add(changedTerrainRegions, now);
       // When the active chunk set changes (chunks streamed in/out), defer placed-asset grounding until
       // movement is idle. Treating streaming like a terrain edit used to invalidate all vegetation and
@@ -10668,17 +10692,18 @@ function createTellusWorld(
         }
       }
     }
-    // Anti-burial: if the live ground has risen above the player — terrain/chunks streamed in after a
-    // teleport, or an EvoFlow raster lifted the surface — snap the avatar up so they never stand inside
-    // the land (the symptom that used to need a manual jump). Only ever pushes UP; downward transitions
-    // (ledges, falls) stay owned by the movement update. Skipped while flying, mid-jump/fall, or riding.
-    // Also skipped in interiors: the flat groundedPosition (y=0) would yank a player off a mezzanine
-    // or staircase back to the ground floor — interior vertical placement is owned by movePlayer3D.
-    const inInterior = Boolean(interiorObject) && Boolean(rapierPhysics?.hasStatics());
-    if (!flying && !playerAirborne && !sailingThingId && !inInterior) {
-      const grounded = groundedPosition(visitorPosition.x, visitorPosition.z, visitorPosition);
-      if (grounded.y > visitorPosition.y + 0.05) {
-        visitorPosition = grounded;
+    // Don't treat a missing chunk's flat fallback as a real floor. Preserve flight, jump,
+    // mounts and interior floors. Classic islands retain their upward-only correction.
+    if (!flying && !playerAirborne && !sailingThingId && !interiorObject) {
+      const { x, y, z } = visitorPosition;
+      const floor = isChunked ? chunkRenderer?.walkHeight(x, z) ?? null
+        : groundedPosition(x, z, visitorPosition).y;
+      const change = idleGroundChange(y, floor);
+      if (change === "fall" && isChunked) {
+        playerAirborne = true;
+        playerVy = 0;
+      } else if (floor !== null && (change === "rise" || (isChunked && change === "settle"))) {
+        visitorPosition = { x, y: floor, z };
         sendPresenceUpdate();
       }
     }
@@ -12668,6 +12693,11 @@ function createTellusWorld(
     rotateGenerated,
     scaleGenerated,
     resetGeneratedScale,
+    editGeneratedPose,
+    fittedSize: (id: string) => {
+      const mesh = generatedMeshes.get(id);
+      return mesh ? fittedModelDimensions(mesh) : null;
+    },
     liftGenerated,
     groundGenerated,
     deleteGenerated,
@@ -16234,6 +16264,10 @@ function App(): React.ReactElement {
   // Store browse/search (server-side over the 3D Asset Manager): debounced query + paged results.
   const [assetSearch, setAssetSearch] = useState("");
   const [assetBrowse, setAssetBrowse] = useState<AssetLibraryModel[]>([]);
+  const [inspector, setInspector] = useState<{
+    thing: GeneratedThing; catalog?: AssetLibraryModel; measured?: Size | null; fromPrompt?: boolean;
+  } | null>(null);
+  useEffect(() => { setInspector(null); }, [activeWorldId]);
   const [assetBrowsePage, setAssetBrowsePage] = useState(1);
   const [assetBrowseHasNext, setAssetBrowseHasNext] = useState(false);
   const [assetBrowseTotal, setAssetBrowseTotal] = useState(0);
@@ -20476,6 +20510,9 @@ function App(): React.ReactElement {
                 <ArrowDown size={17} />
               </button>
             </div>
+            <button type="button" className="asset-inspect-open" onClick={() => setInspector({
+              thing: { ...activeSelectedThing }, measured: worldRef.current?.fittedSize(activeSelectedThing.id),
+            })}>Size &amp; rotation</button>
             <div className="selected-transform-stack" aria-label="Scale controls">
               <button
                 type="button"
@@ -20573,9 +20610,7 @@ function App(): React.ReactElement {
                     type="button"
                     title={`${model.name}${model.reuseReason ? ` - ${model.reuseReason}` : ""}`}
                     onClick={() => {
-                      worldRef.current?.addLibraryAsset(model);
-                      setPrompt("");
-                      setCreatePromptOpen(false);
+                      setInspector({ thing: catalogThing(model), catalog: model, fromPrompt: true });
                     }}
                   >
                     {model.hasThumbnail && !model.id.startsWith("world:") ? (
@@ -20588,7 +20623,7 @@ function App(): React.ReactElement {
                       <Box size={15} />
                     )}
                     <span>{model.name}</span>
-                    <small>Place</small>
+                    <small>Preview</small>
                   </button>
                 ))}
               </div>
@@ -20627,6 +20662,17 @@ function App(): React.ReactElement {
         />
       )}
 
+      {inspector && (
+        <AssetInspector {...inspector} onClose={() => setInspector(null)} onApply={pose => {
+          if (inspector.catalog) {
+            worldRef.current?.addLibraryAsset(inspector.catalog, { pose });
+            if (inspector.fromPrompt) { setPrompt(""); setCreatePromptOpen(false); }
+          } else {
+            worldRef.current?.editGeneratedPose(inspector.thing.id, pose);
+          }
+          setInspector(null);
+        }} />
+      )}
       {assetPanelOpen && (
       <aside className="tool-panel asset-tool-panel" aria-label="Asset panel">
         {assetPanelOpen && (
@@ -20863,7 +20909,7 @@ function App(): React.ReactElement {
                       <AssetTile
                         key={model.id}
                         model={model}
-                        onSelect={(m) => worldRef.current?.addLibraryAsset(m)}
+                        onSelect={catalog => setInspector({ thing: catalogThing(catalog), catalog })}
                       />
                     ))}
                   </div>

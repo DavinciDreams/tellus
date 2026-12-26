@@ -1,7 +1,7 @@
 {
   "assetForgeApiBase": "",
   "apiBase": "https://tellus-api.example.com",
-  "generationProvider": "instantmesh-gradio",
+  "generationProvider": "pixal3d-gradio",
   "agentModel": "GLM-5.1",
   "worldApiBase": "https://tellus-world.agentstarter.workers.dev",
   "worldId": "new-world",
