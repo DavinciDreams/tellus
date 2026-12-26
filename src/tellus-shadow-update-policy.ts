@@ -5,6 +5,7 @@ export type ShadowRefreshReason =
   | "invalidated"
   | "mode-change"
   | "sun-angle"
+  | "mount"
   | "reconcile";
 
 export type ShadowUpdateDecision = {
@@ -17,6 +18,8 @@ export type ShadowUpdateInput = {
   mode: DayNightMode;
   phase: number;
   nowMs: number;
+  mountId?: string;
+  mountMoving?: boolean;
 };
 
 export type ShadowUpdatePolicyOptions = {
@@ -55,6 +58,9 @@ export class ShadowUpdatePolicy {
   private refreshes = 0;
   private skips = 0;
   private lastReason: ShadowRefreshReason | null = null;
+  private mountId?: string;
+  private mountMoving = false;
+  private settleAt = Infinity;
 
   constructor(options: ShadowUpdatePolicyOptions = {}) {
     this.cyclePhaseStep =
@@ -75,6 +81,15 @@ export class ShadowUpdatePolicy {
     }
 
     const phase = normalizedPhase(input.phase);
+    const moving = Boolean(input.mountId && input.mountMoving);
+    const mountChanged = input.mountId !== this.mountId || moving !== this.mountMoving;
+    if (mountChanged) {
+      // The gait fades to idle over 180 ms. Capture both the final location
+      // and the settled pose, then let a stationary mount reuse the map.
+      this.settleAt = moving ? Infinity : input.nowMs + 200;
+      this.mountId = input.mountId;
+      this.mountMoving = moving;
+    }
     const elapsed = this.refreshes === 0 ? Number.POSITIVE_INFINITY : input.nowMs - this.lastRefreshAt;
     let reason: ShadowRefreshReason | null = null;
 
@@ -82,6 +97,8 @@ export class ShadowUpdatePolicy {
       reason = "initial";
     } else if (this.invalidated) {
       reason = "invalidated";
+    } else if (mountChanged || input.nowMs >= this.settleAt || (moving && elapsed >= this.cycleMinIntervalMs)) {
+      reason = "mount";
     } else if (input.mode !== this.lastMode) {
       reason = "mode-change";
     } else if (input.mode !== "cycle" && phaseDistance(phase, this.lastRefreshPhase) > FIXED_PHASE_EPSILON) {
@@ -105,6 +122,7 @@ export class ShadowUpdatePolicy {
     }
 
     this.invalidated = false;
+    if (input.nowMs >= this.settleAt) this.settleAt = Infinity;
     this.lastMode = input.mode;
     this.lastRefreshPhase = phase;
     this.lastRefreshAt = input.nowMs;

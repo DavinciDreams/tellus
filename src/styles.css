@@ -1079,6 +1079,57 @@ textarea::placeholder {
   margin-top: 6px;
 }
 
+.graphics-button, .graphics-dialog button, .graphics-dialog select {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 1px solid var(--hud-border-soft);
+  border-radius: 9px;
+  padding: 7px 10px;
+  min-height: 34px;
+  color: var(--hud-text);
+  background: var(--hud-bg);
+  cursor: pointer;
+  font: 600 13px/1.25 system-ui, sans-serif;
+}
+.graphics-button:hover, .graphics-dialog button:hover { border-color: var(--hud-gold-bright); }
+.graphics-dialog {
+  margin: auto;
+  padding: 0;
+  width: min(360px, 92vw);
+  max-height: 92dvh;
+  color: var(--hud-text);
+  color-scheme: dark;
+  border: 1px solid var(--hud-border);
+  border-radius: 18px;
+  background: #0d2922;
+  box-shadow: var(--hud-shadow);
+  pointer-events: auto;
+}
+.graphics-dialog::backdrop { background: rgb(3 17 11 / 32%); }
+.graphics-body { padding: 18px 20px; }
+.graphics-body header, .graphics-body label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.graphics-body h2 { margin: 0 auto 0 0; font: bold 25px Georgia, serif; color: var(--hud-text); }
+.graphics-body header span { color: var(--hud-green); font-size: 13px; font-variant-numeric: tabular-nums; }
+.graphics-body header button { padding: 7px; }
+.graphics-presets { display: grid; grid-template-columns: 1fr 1.25fr 1fr; gap: 5px; margin: 16px 0; }
+.graphics-presets button { padding: 8px 3px; }
+.graphics-presets button[aria-pressed="true"] { color: #132b23; background: var(--hud-gold-bright); }
+.graphics-body label { min-height: 48px; border-top: 1px solid var(--hud-border-soft); font-size: 14px; cursor: pointer; }
+.graphics-body select { min-width: 104px; background: #1b4032; }
+.graphics-body input[type="checkbox"] { width: 19px; height: 19px; margin: 0 5px; accent-color: var(--hud-gold-bright); }
+.graphics-body p { color: var(--hud-muted); font-size: 13px; line-height: 1.45; margin: 8px 0 0; }
+@media (max-width: 650px) {
+  .graphics-button span { display: none; }
+  .graphics-button { padding: 8px; }
+}
+
 .world-top-bar .top-left-cluster {
   display: grid;
   gap: 0;

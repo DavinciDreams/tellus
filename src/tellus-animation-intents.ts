@@ -143,7 +143,7 @@ const actorIntentPreference: Partial<Record<AnimationActorKind, Partial<Record<A
     flap: ["flap", "fly", "idle"],
   },
   mount: {
-    idle: ["idle", "stand", "graze", "walk"],
+    idle: ["idle", "stand", "graze"],
     walk: ["walk", "run", "idle"],
     run: ["run", "walk", "idle"],
     fly: ["fly", "flap", "run", "walk"],
@@ -225,6 +225,7 @@ export function selectAnimationClipByIntent<T extends NamedAnimationClip>(
     actor?: AnimationActorKind;
     metadataForClip?: (clip: T) => AssetAnimationMetadata | undefined;
     reject?: (clip: T) => boolean;
+    requireMatch?: boolean;
   } = {},
 ): T | undefined {
   const usable = clips.filter((clip) => !options.reject?.(clip));
@@ -238,7 +239,7 @@ export function selectAnimationClipByIntent<T extends NamedAnimationClip>(
     const match = usable.find((clip) => animationClipNameMatches(clip.name, terms));
     if (match) return match;
   }
-  return usable[0];
+  return options.requireMatch ? undefined : usable[0];
 }
 
 export function inferAnimationIntentFromText(text: string): AnimationIntent | null {

@@ -1,4 +1,5 @@
 import type { createRoot } from "react-dom/client";
+import type { Graphics } from "./tellus-graphics";
 import type * as THREE from "three";
 import type { AssetAnimationMetadata } from "./tellus-animation-intents";
 import type { ProcPlantVegetationStats } from "./tellus-procplant-vegetation";
@@ -431,6 +432,7 @@ export interface TellusWorldApi {
   importGeneratedThings(things: WorldGeneratedThing[]): void;
   setSkyboxUrl(url: string): Promise<string | null>;
   setWaterSettings(settings: WaterSettings): void;
+  setGraphics(settings: Graphics): void;
   setGenerationProvider(provider: GenerationProvider): void;
   setPlayerGenerationProvider(provider: RoleGenerationProvider): void;
   setAgentGenerationProvider(provider: RoleGenerationProvider): void;

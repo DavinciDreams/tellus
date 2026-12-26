@@ -1355,6 +1355,40 @@ describe("procplant vegetation", () => {
     vegetation.dispose();
   });
 
+  it("keeps terrain edits live on a reused plan and replans on view or chunk changes", () => {
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(60, 1, 0.1, 500);
+    let mode: "first" | "third" = "first";
+    const vegetation = createProcPlantVegetation({
+      scene,
+      camera: () => camera,
+      viewMode: () => mode,
+      worldId: "chunked-plan-cache-test",
+      sampleHeight: () => 1,
+      samplePaint: () => "meadow",
+      bounds: { minX: -320, maxX: 320, minZ: -320, maxZ: 320 },
+      densityMultiplier: 0,
+    });
+
+    for (let frame = 0; frame < 180; frame++) vegetation.update(1, 1, 1, 60, frame * 100);
+    const settled = vegetation.stats();
+    expect(settled.queuedRebuilds).toBe(0);
+    camera.rotation.y = 0.01;
+    vegetation.notifyRegionsChanged([{ minX: 1, maxX: 2, minZ: 1, maxZ: 2 }]);
+    vegetation.update(1, 1, 1, 60, 18_000);
+    expect(vegetation.stats().chunksCreated).toBe(settled.chunksCreated);
+    expect(vegetation.stats().chunksBuilt).toBe(settled.chunksBuilt + 1);
+
+    mode = "third";
+    vegetation.update(1, 1, 1, 60, 18_100);
+    expect(scene.getObjectByName("tellus-procplants-4,4")).toBeDefined();
+    vegetation.update(17, 1, 1, 60, 18_200);
+    expect(scene.getObjectByName("tellus-procplants-5,4")).toBeDefined();
+    vegetation.update(17, 1, 1, 60, 27_000);
+    expect(scene.getObjectByName("tellus-procplants--4,4")).toBeUndefined();
+    vegetation.dispose();
+  });
+
   it("prefetches a bounded cheap porch beyond the first-person sightline", () => {
     const scene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(60, 1, 0.1, 200);
@@ -1403,6 +1437,27 @@ describe("procplant vegetation", () => {
     expect(stats.lod1).toBe(0);
     expect(stats.lod2).toBe(0);
 
+    vegetation.dispose();
+  });
+
+  it("switches detail while stationary and refines in place in both directions", () => {
+    let detailed = true;
+    const vegetation = createProcPlantVegetation({
+      scene: new THREE.Scene(),
+      worldId: "chunked-detail-switch",
+      sampleHeight: () => 1, samplePaint: () => "meadow",
+      maxRing: 2, densityMultiplier: 0, fullDetailLod: () => detailed,
+    });
+    let now = 0;
+    const settle = () => {
+      for (let i = 0; i < 60; i++) vegetation.update(0, 0, 1, 60, now += 300);
+      return vegetation.stats();
+    };
+    expect(settle()).toMatchObject({ lod0: 25, chunks: 25 });
+    detailed = false;
+    expect(settle()).toMatchObject({ lod0: 1, lod1: 24, chunks: 25 });
+    detailed = true;
+    expect(settle()).toMatchObject({ lod0: 25, lod1: 0, chunks: 25 });
     vegetation.dispose();
   });
 

@@ -273,6 +273,7 @@ import {
   type WorldThingRuntimeProfile,
 } from "./tellus-world-object-profile";
 import { assetRenderLodLevel } from "./tellus-asset-lod-policy";
+import { planWorldModelLoads } from "./tellus-world-model-queue";
 import {
   DAY_NIGHT_MODE_OPTIONS,
   LIGHTING_MOOD_OPTIONS,
@@ -312,6 +313,8 @@ import {
   type AnimationIntent,
 } from "./tellus-animation-intents";
 import "./styles.css";
+import { GraphicsControls } from "./GraphicsControls";
+import { loadGraphics } from "./tellus-graphics";
 
 // Attach X-Tellus-Session to every Hyades API call (agent endpoints, world meta PATCH, state, pay)
 // before ANY fetch fires — the /live WebSocket keeps the soft ?userId= identity instead.
@@ -790,6 +793,7 @@ function createTellusWorld(
   };
   type GeneratedMotionMode = AnimationIntent;
   type GeneratedClipOptions = {
+    stationaryMount?: boolean;
     ignoreExplicit?: boolean;
     movementHints?: string[];
     preferSit?: boolean;
@@ -885,14 +889,12 @@ function createTellusWorld(
       },
       visibleMeshes,
       queue: {
-        pending: worldModelLoadQueue.length,
-        queuedUnique: queuedWorldModelLoads.size,
+        pending: worldModelLoadEnqueuedAt.size,
+        queuedUnique: worldModelLoadEnqueuedAt.size,
         active: activeWorldModelLoads,
         maxActive: generatedModelLoadConcurrency(),
         pumpDelayMs: WORLD_MODEL_LOAD_PUMP_DELAY_MS,
-        pausedForMotion:
-          hasMovementKeyHeld() ||
-          performance.now() - lastWorldModelLoadMotionAt < WORLD_MODEL_LOAD_MOTION_GRACE_MS,
+        pausedForMotion,
       },
       loads: {
         enqueued: generatedModelLoadStats.enqueued,
@@ -1514,7 +1516,12 @@ function createTellusWorld(
       return false;
     }
   };
-  const lowGpuPixelRatioCap = () => (lowGpuDebug() ? 0.75 : 1.5);
+  let graphics = loadGraphics();
+  const applyReflectionRate = () => {
+    for (const surface of [ocean, pondWater]) {
+      surface.traverse((child) => child.userData.setReflectionRate?.(graphics.reflections));
+    }
+  };
   const renderEveryDebug = () => {
     try {
       const value = Number(window.localStorage.getItem("tellus.renderEvery"));
@@ -1539,7 +1546,7 @@ function createTellusWorld(
   };
   const applyLowGpuDebugMode = () => {
     if (!renderer) return;
-    let pixelRatioCap = lowGpuPixelRatioCap();
+    let pixelRatioCap: number = lowGpuDebug() ? 0.75 : graphics.pixelRatio;
     if (!lowGpuDebug()) {
       try {
         const configured = Number(window.localStorage.getItem("tellus.pixelRatioCap"));
@@ -1550,8 +1557,11 @@ function createTellusWorld(
         // Keep the default cap when storage is unavailable.
       }
     }
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, pixelRatioCap));
-    renderer.shadowMap.enabled = !lowGpuDebug();
+    const ratio = Math.min(window.devicePixelRatio, pixelRatioCap);
+    if (renderer.getPixelRatio() !== ratio) renderer.setPixelRatio(ratio);
+    renderer.shadowMap.enabled = sun.castShadow = graphics.shadows && !lowGpuDebug();
+    procplants.setVisible(graphics.plants && !interiorObject);
+    applyReflectionRate();
     // Force a shadow refresh next render whenever this runs (e.g. toggling low-GPU mode back on).
     shadowUpdates.invalidate();
   };
@@ -1744,10 +1754,10 @@ function createTellusWorld(
         densityMultiplier: procPlantDensityPreference,
         isExcluded: terrainVegetationExcluded,
         viewMode: () => cameraMode,
-        fullDetailLod: activeWorldTemplate === "tellus",
+        fullDetailLod: () => activeWorldTemplate === "tellus" && graphics.distantDetail,
         shouldPauseBuild: hasMovementKeyHeld,
         shadowProxyBudget: () => {
-          if (lowGpuDebug()) return 0;
+          if (!graphics.shadows || lowGpuDebug()) return 0;
           if (runtimeConfig.dayNightMode === "cycle") return 96;
           return cameraMode === "third" ? 128 : 96;
         },
@@ -1757,7 +1767,7 @@ function createTellusWorld(
           else shadowCasterFocus.set(visitorPosition.x, visitorPosition.y, visitorPosition.z);
           shadowUpdates.invalidate();
         },
-        windStrength: () => lowGpuDebug() ? 0 : 1,
+        windStrength: () => !graphics.wind || lowGpuDebug() ? 0 : 1,
         shouldDeferBuild: () => {
           const terrainStats = chunkRenderer?.stats();
           const terrainReady = !isChunked || Boolean(
@@ -1836,8 +1846,7 @@ function createTellusWorld(
     if (!terrainOnlyDebug() || terrainOnlyLayersDisposed) return;
     vegetation.dispose();
     procplants.dispose();
-    worldModelLoadQueue.length = 0;
-    queuedWorldModelLoads.clear();
+    worldModelLoadEnqueuedAt.clear();
     terrainOnlyLayersDisposed = true;
   };
   window.__tellusSetTerrainOnly = (enabled = true) => {
@@ -2564,7 +2573,7 @@ function createTellusWorld(
     interiorSceneUrl = null;
     rapierPhysics?.clearStatics();
     chunkRenderer?.setVisible(true);
-    procplants.setVisible(true);
+    procplants.setVisible(graphics.plants);
     ocean.visible = showsWorldWaterSurface;
     archipelago.visible = !isContinentalChunkedWorld;
     terrain.visible = !isChunked;
@@ -4180,6 +4189,9 @@ function createTellusWorld(
   const setWaterSettings = (settings: WaterSettings) => {
     runtimeConfig.waterSettings = parseWaterSettings(settings, runtimeConfig.waterSettings);
     const previousOceanMaterial = ocean.material;
+    if (!Array.isArray(previousOceanMaterial) && previousOceanMaterial.userData.tellusReflectorTarget) {
+      ocean.remove(previousOceanMaterial.userData.tellusReflectorTarget);
+    }
     ocean.material = useWebGPU
       ? createBackdropWaterMaterial(runtimeConfig.waterSettings)
       : createFallbackOceanMaterial(
@@ -4187,6 +4199,7 @@ function createTellusWorld(
           ocean.userData.tellusShoreDistanceField as WaterShoreDistanceField | undefined,
         );
     configureCalmLakeBase(ocean.material);
+    if (ocean.material.userData.tellusReflectorTarget) ocean.add(ocean.material.userData.tellusReflectorTarget);
     disposeMaterial(previousOceanMaterial);
 
     const rebuiltPond = createPondWater({
@@ -4211,6 +4224,7 @@ function createTellusWorld(
       pondWater.add(child);
     }
     pondWater.userData = { ...rebuiltPond.userData };
+    applyReflectionRate();
     updatePondSurfacePosition();
   };
 
@@ -5814,12 +5828,15 @@ function createTellusWorld(
         : (mode === "walk" || mode === "run") && vehicle === "water"
           ? "swim"
           : mode;
+    const matched = selectAnimationClipByIntent(clips, effectiveMode, {
+      actor: animationActorKindForThing(thing, vehicle),
+      metadataForClip: (clip) => metadataForGeneratedClip(thing, clip.name),
+      reject: rejectGeneratedClip,
+      requireMatch: options.stationaryMount,
+    });
+    if (options.stationaryMount) return matched;
     return (
-      selectAnimationClipByIntent(clips, effectiveMode, {
-        actor: animationActorKindForThing(thing, vehicle),
-        metadataForClip: (clip) => metadataForGeneratedClip(thing, clip.name),
-        reject: rejectGeneratedClip,
-      }) ??
+      matched ??
       (mode === "walk" ? findAny(["walk", "trot", "crawl", "creep", "slither"]) : undefined) ??
       (mode === "run" ? findAny(["run", "gallop", "canter", "dash"]) : undefined) ??
       findAny(["idle"]) ??
@@ -5918,7 +5935,10 @@ function createTellusWorld(
     if (mountedAnimationThingId === thing.id && mountedAnimationMode === mode) return;
     const model = generatedMeshes.get(thing.id);
     if (!model || model.userData.loadedModelUrl !== thing.modelUrl) return;
-    playGeneratedClip(thing.id, model, mode, vehicleMode(thing), { ignoreExplicit: true });
+    const playing = playGeneratedClip(thing.id, model, mode, vehicleMode(thing), {
+      ignoreExplicit: true, stationaryMount: !moving,
+    });
+    if (!moving && !playing && generatedAnimationMixers.has(thing.id)) stopGeneratedAnimation(thing.id);
     mountedAnimationThingId = thing.id;
     mountedAnimationMode = mode;
   };
@@ -6670,9 +6690,9 @@ function createTellusWorld(
   const WORLD_MODEL_LOAD_PUMP_DELAY_MS = 120;
   const WORLD_MODEL_LOAD_MOTION_GRACE_MS = 800;
   let activeWorldModelLoads = 0;
-  const worldModelLoadQueue: string[] = [];
-  const queuedWorldModelLoads = new Set<string>();
+  const loadingWorldModels = new Map<string, string>();
   const worldModelLoadEnqueuedAt = new Map<string, number>();
+  let pausedForMotion = false;
   let worldModelLoadPumpScheduled = false;
   let lastWorldModelLoadMotionAt = Number.NEGATIVE_INFINITY;
   const generatedModelLoadStats = {
@@ -6848,28 +6868,6 @@ function createTellusWorld(
     transientModelRetryTimers.set(thingId, timer);
   };
 
-  const sortWorldModelLoadQueue = () => {
-    const loadScore = (id: string) => {
-      const thing = thingById(id);
-      if (!thing) return Number.POSITIVE_INFINITY;
-      const dx = thing.position.x - visitorPosition.x;
-      const dz = thing.position.z - visitorPosition.z;
-      const distance = Math.hypot(dx, dz);
-      if (distance <= 0.001) return 0;
-      const forwardX = Math.sin(yaw);
-      const forwardZ = Math.cos(yaw);
-      const facing = (dx * forwardX + dz * forwardZ) / distance;
-      const behindPenalty = facing < -0.2 ? 18 : 0;
-      const sidePenalty = facing < 0.25 ? 8 : 0;
-      return distance + behindPenalty + sidePenalty;
-    };
-    worldModelLoadQueue.sort((a, b) => {
-      if (selectedThingId === a) return -1;
-      if (selectedThingId === b) return 1;
-      return loadScore(a) - loadScore(b);
-    });
-  };
-
   const scheduleWorldModelLoadPump = () => {
     if (worldModelLoadPumpScheduled || destroyed) return;
     worldModelLoadPumpScheduled = true;
@@ -6881,21 +6879,18 @@ function createTellusWorld(
 
   const pumpWorldModelLoadQueue = () => {
     if (destroyed) return;
-    if (
-      worldModelLoadQueue.length > 0 &&
-      activeWorldModelLoads === 0 &&
-      (hasMovementKeyHeld() ||
-        performance.now() - lastWorldModelLoadMotionAt < WORLD_MODEL_LOAD_MOTION_GRACE_MS)
-    ) {
-      scheduleWorldModelLoadPump();
-      return;
-    }
-    const maxWorldModelLoads = generatedModelLoadConcurrency();
-    while (activeWorldModelLoads < maxWorldModelLoads && worldModelLoadQueue.length > 0) {
-      sortWorldModelLoadQueue();
-      const id = worldModelLoadQueue.shift();
-      if (!id) return;
-      queuedWorldModelLoads.delete(id);
+    pausedForMotion = false;
+    if (worldModelLoadEnqueuedAt.size === 0) return;
+    const now = performance.now();
+    const moving = hasMovementKeyHeld() || now - lastWorldModelLoadMotionAt < WORLD_MODEL_LOAD_MOTION_GRACE_MS;
+    const maxWorldModelLoads = moving ? 1 : generatedModelLoadConcurrency();
+    if (activeWorldModelLoads >= maxWorldModelLoads) return; // completion wakes the pump
+    const plan = planWorldModelLoads(worldModelLoadEnqueuedAt, (id) => {
+      const thing = thingById(id);
+      return thing && { position: thing.position, mount: isMountThing(thing) };
+    }, visitorPosition, yaw, selectedThingId, now, moving);
+    for (const id of plan) {
+      if (activeWorldModelLoads >= maxWorldModelLoads) break;
       const enqueuedAt = worldModelLoadEnqueuedAt.get(id);
       worldModelLoadEnqueuedAt.delete(id);
       const thing = thingById(id);
@@ -6916,6 +6911,7 @@ function createTellusWorld(
       }
       const currentMesh = generatedMeshes.get(thing.id);
       if (currentMesh?.userData.loadedModelUrl === modelUrl) continue;
+      loadingWorldModels.set(id, modelUrl);
       activeWorldModelLoads++;
       const loadStartedAt = performance.now();
       const queueWaitMs =
@@ -7000,9 +6996,14 @@ function createTellusWorld(
           publish();
         })
         .finally(() => {
+          if (loadingWorldModels.get(id) === modelUrl) loadingWorldModels.delete(id);
           activeWorldModelLoads--;
           scheduleWorldModelLoadPump();
         });
+    }
+    if (worldModelLoadEnqueuedAt.size && activeWorldModelLoads === 0) {
+      pausedForMotion = moving;
+      scheduleWorldModelLoadPump();
     }
   };
 
@@ -7010,7 +7011,6 @@ function createTellusWorld(
     if (terrainOnlyDebug()) return;
     if (staticTerrainSuppressesGeneratedVegetation(thing)) {
       removeGeneratedMeshOnly(thing.id);
-      queuedWorldModelLoads.delete(thing.id);
       worldModelLoadEnqueuedAt.delete(thing.id);
       return;
     }
@@ -7019,11 +7019,18 @@ function createTellusWorld(
     if (currentMesh?.userData.loadedModelUrl === thing.modelUrl) {
       return;
     }
-    if (queuedWorldModelLoads.has(thing.id)) return;
-    queuedWorldModelLoads.add(thing.id);
+    // Transform echoes can arrive during download or retry backoff. A replacement
+    // URL for the same id must still be admitted immediately.
+    if (worldModelLoadEnqueuedAt.has(thing.id) || loadingWorldModels.get(thing.id) === thing.modelUrl) return;
+    const retryTimer = transientModelRetryTimers.get(thing.id);
+    if (retryTimer !== undefined) {
+      if (currentMesh?.userData.transientLoadFailedFor === thing.modelUrl) return;
+      window.clearTimeout(retryTimer);
+      transientModelRetryTimers.delete(thing.id);
+      transientModelLoadFailures.delete(thing.id);
+    }
     worldModelLoadEnqueuedAt.set(thing.id, performance.now());
     generatedModelLoadStats.enqueued += 1;
-    worldModelLoadQueue.push(thing.id);
     scheduleWorldModelLoadPump();
   };
 
@@ -9463,7 +9470,10 @@ function createTellusWorld(
         boat.position = { x: horiz.x, y: clamp(y, floor, MAX_ALTITUDE), z: horiz.z };
         captureGroundRelativeOffsetFromPosition(boat);
       } else {
-        if (!hasInput) return;
+        if (!hasInput) {
+          updateMountedAnimation(boat, false);
+          return;
+        }
         boat.position = movedVehiclePositionForCurrentWorld(
           boat,
           boat.position.x + movement.x,
@@ -10661,7 +10671,7 @@ function createTellusWorld(
         groundedForMs: settledMs,
         spawnTerrainReady,
         avatarReady: !localAvatarPending,
-        procplantsEnabled,
+        procplantsEnabled: procplantsEnabled && graphics.plants,
         vegetation: plantStats,
       })) {
         window.clearTimeout(loadingOverlaySafetyTimer);
@@ -10739,7 +10749,7 @@ function createTellusWorld(
         perfDiagnostics.phases.vegetationMs,
       );
       phaseStartedAt = performance.now();
-      procplants.update(visitorPosition.x, visitorPosition.z, visitorPosition.y, fpsValue, now);
+      if (graphics.plants) procplants.update(visitorPosition.x, visitorPosition.z, visitorPosition.y, fpsValue, now);
       perfDiagnostics.phases.procplantsMs = performance.now() - phaseStartedAt;
       perfDiagnostics.phases.maxProcplantsMs = Math.max(
         perfDiagnostics.phases.maxProcplantsMs,
@@ -10768,6 +10778,9 @@ function createTellusWorld(
         // movement. A slow reconciliation refresh picks up newly streamed casters.
         const shadowDecision = shadowUpdates.next({
           enabled: renderer.shadowMap.enabled,
+          mountId: sailingThingId,
+          mountMoving: mountedAnimationThingId === sailingThingId &&
+            (mountedAnimationMode === "walk" || mountedAnimationMode === "run"),
           mode: runtimeConfig.dayNightMode,
           phase: currentLightingPhase,
           nowMs: now,
@@ -10777,7 +10790,7 @@ function createTellusWorld(
           shadowCameraFit = fitDirectionalShadowCamera(
             sun,
             sunOffset,
-            canopyShadowCasterBounds,
+            graphics.plants && !interiorObject ? canopyShadowCasterBounds : null,
             shadowFallbackFocus,
           );
           sun.shadow.needsUpdate = true;
@@ -12722,6 +12735,10 @@ function createTellusWorld(
     importGeneratedThings,
     setSkyboxUrl,
     setWaterSettings,
+    setGraphics: (next) => {
+      graphics = next;
+      applyLowGpuDebugMode();
+    },
     setGenerationProvider,
     setPlayerGenerationProvider,
     setAgentGenerationProvider,
@@ -18364,6 +18381,7 @@ function App(): React.ReactElement {
             {debugPanel}
             <div className="brand-hud-actions">
               <AuthControls />
+              <GraphicsControls worldRef={worldRef} fps={<DebugFpsValue worldRef={worldRef} />} />
               <details className="world-help">
                 <summary title="Controls" aria-label="Controls">
                   <CircleHelp size={16} />

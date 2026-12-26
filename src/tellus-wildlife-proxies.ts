@@ -91,12 +91,23 @@ export const createWildlifeProxyGeometry = (): THREE.BufferGeometry => {
   return merged;
 };
 
+// A culled draw may miss several GPU uploads. Replace prior pending ranges with the
+// whole live prefix so no edits are lost and the queue cannot grow while offscreen.
+function uploadActive(attribute: THREE.InstancedBufferAttribute, count: number): void {
+  attribute.clearUpdateRanges();
+  attribute.addUpdateRange(0, count * attribute.itemSize);
+  attribute.needsUpdate = true;
+}
+
 /**
  * One-draw fallback for wildlife outside the skinned near field. A future VAT deer
  * renderer can replace this class without changing simulation, interpolation, or LOD.
  */
 export class WildlifeProxyRenderer {
-  readonly #mesh: THREE.InstancedMesh;
+  #mesh?: THREE.InstancedMesh;
+  readonly #scene: THREE.Scene;
+  readonly #capacity: number;
+  readonly #slots: { x: number; y: number; z: number; yaw: number; scale: number; tint: number }[] = [];
   readonly #matrix = new THREE.Matrix4();
   readonly #position = new THREE.Vector3();
   readonly #rotation = new THREE.Quaternion();
@@ -104,49 +115,89 @@ export class WildlifeProxyRenderer {
   readonly #color = new THREE.Color();
 
   constructor(scene: THREE.Scene, capacity = MAX_PROXIES) {
+    this.#scene = scene;
+    this.#capacity = Math.max(1, capacity);
+  }
+
+  // Most worlds have no managed deer. Don't build geometry or reserve buffers on entry.
+  #createMesh(): THREE.InstancedMesh {
     const geometry = createWildlifeProxyGeometry();
     const material = new THREE.MeshStandardMaterial({
       color: 0x9a7044,
       roughness: 0.92,
       metalness: 0,
     });
-    this.#mesh = new THREE.InstancedMesh(geometry, material, Math.max(1, capacity));
-    this.#mesh.name = "tellus-wildlife-proxies";
-    this.#mesh.castShadow = false;
-    this.#mesh.receiveShadow = false;
-    this.#mesh.frustumCulled = true;
-    this.#mesh.count = 0;
-    this.#mesh.userData.wildlifeProxy = true;
-    scene.add(this.#mesh);
+    const mesh = new THREE.InstancedMesh(geometry, material, this.#capacity);
+    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    mesh.name = "tellus-wildlife-proxies";
+    mesh.castShadow = false;
+    mesh.receiveShadow = false;
+    mesh.frustumCulled = true;
+    mesh.count = 0;
+    mesh.userData.wildlifeProxy = true;
+    this.#scene.add(mesh);
+    return mesh;
   }
 
   sync(assignments: readonly WildlifeLodAssignment[], poses: ReadonlyMap<string, WildlifePresentationPose>): void {
     let slot = 0;
+    let moved = false;
+    let recolored = false;
     for (const assignment of assignments) {
       if (assignment.tier !== "instanced" && assignment.tier !== "impostor") continue;
       const pose = poses.get(assignment.id);
-      if (!pose || slot >= this.#mesh.instanceMatrix.count) continue;
-      this.#position.set(pose.position.x, pose.position.y, pose.position.z);
-      this.#rotation.setFromAxisAngle(THREE.Object3D.DEFAULT_UP, pose.rotationY);
+      if (!pose) continue;
+      const mesh = this.#mesh ??= this.#createMesh();
+      if (slot >= mesh.instanceMatrix.count) break;
+      const { x, y, z } = pose.position;
+      const yaw = pose.rotationY;
       const scale = assignment.tier === "instanced" ? 1 : 0.82;
-      this.#scale.setScalar(scale);
-      this.#matrix.compose(this.#position, this.#rotation, this.#scale);
-      this.#mesh.setMatrixAt(slot, this.#matrix);
-      this.#color.set(pose.state === "flee" ? 0xb86c38 : pose.state === "graze" ? 0x83633f : 0x9a7044);
-      this.#mesh.setColorAt(slot, this.#color);
+      const tint = pose.state === "flee" ? 0xb86c38 : pose.state === "graze" ? 0x83633f : 0x9a7044;
+      const prev = this.#slots[slot] ??= { x, y, z, yaw, scale, tint };
+      if (slot >= mesh.count || prev.x !== x || prev.y !== y || prev.z !== z || prev.yaw !== yaw || prev.scale !== scale) {
+        this.#position.set(x, y, z);
+        this.#rotation.setFromAxisAngle(THREE.Object3D.DEFAULT_UP, yaw);
+        this.#scale.setScalar(scale);
+        this.#matrix.compose(this.#position, this.#rotation, this.#scale);
+        mesh.setMatrixAt(slot, this.#matrix);
+        prev.x = x;
+        prev.y = y;
+        prev.z = z;
+        prev.yaw = yaw;
+        prev.scale = scale;
+        moved = true;
+      }
+      if (slot >= mesh.count || prev.tint !== tint) {
+        mesh.setColorAt(slot, this.#color.set(tint));
+        prev.tint = tint;
+        recolored = true;
+      }
       slot++;
     }
-    this.#mesh.count = slot;
-    this.#mesh.visible = slot > 0;
-    this.#mesh.instanceMatrix.needsUpdate = true;
-    if (this.#mesh.instanceColor) this.#mesh.instanceColor.needsUpdate = true;
+    const mesh = this.#mesh;
+    if (!mesh) return;
+    if (moved || mesh.count !== slot) {
+      // Three.js caches these across setMatrixAt calls. A moving herd must not be
+      // culled against its previous location, or a previously empty draw.
+      mesh.boundingSphere = null;
+      mesh.boundingBox = null;
+    }
+    mesh.count = slot;
+    mesh.visible = slot > 0;
+    if (moved) uploadActive(mesh.instanceMatrix, slot);
+    if (recolored && mesh.instanceColor) uploadActive(mesh.instanceColor, slot);
   }
 
   dispose(): void {
-    this.#mesh.removeFromParent();
-    this.#mesh.geometry.dispose();
-    const material = this.#mesh.material;
+    const mesh = this.#mesh;
+    if (!mesh) return;
+    mesh.removeFromParent();
+    mesh.dispose();
+    mesh.geometry.dispose();
+    const material = mesh.material;
     if (Array.isArray(material)) material.forEach((entry) => entry.dispose());
     else material.dispose();
+    this.#mesh = undefined;
+    this.#slots.length = 0;
   }
 }
