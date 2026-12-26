@@ -272,6 +272,7 @@ import {
   defaultScaleForRealisticKind,
   inferAssetVehicleMode,
   normalizeWorldThingAssetIdentity,
+  remoteRidePosition,
   seatPositionForWorldThing,
   type WorldThingRuntimeProfile,
 } from "./tellus-world-object-profile";
@@ -994,6 +995,7 @@ function createTellusWorld(
   const petOwnerId = userId || visitorId;
   const remoteVisitorMeshes = new Map<string, THREE.Group>();
   const remoteVisitors = new Map<string, WorldPresence>();
+  let nextRemoteRideUpdate = 0;
   // Rigged VRM avatar upgrades, keyed by visitorId (the local player's rig uses its own visitorId
   // — applyRemotePresence never creates a remote entry for it). Each rig's update(dt) runs in
   // animate(); rigs are disposed on remote prune and on destroy.
@@ -4544,6 +4546,8 @@ function createTellusWorld(
       );
       mesh.position.set(position.x, position.y, position.z);
       mesh.userData.lastSeenAt = remote.lastSeenAt;
+      if (remote.mountedThingId) nextRemoteRideUpdate = 0;
+      else avatarRigs.get(remote.visitorId)?.setMounted(false);
       // Walk/idle/airborne for remotes is inferred from successive presence targets.
       avatarRigs
         .get(remote.visitorId)
@@ -9142,7 +9146,7 @@ function createTellusWorld(
   const riderPositionForThing = (thing: GeneratedThing): Vec3 => {
     const mesh = generatedMeshes.get(thing.id);
     if (mesh) {
-      const key = `${thing.id}:${thing.modelUrl ?? ""}:${thing.scale.toFixed(2)}`;
+      const key = `${thing.id}:${mesh.uuid}:${thing.modelUrl ?? ""}:${thing.scale.toFixed(2)}`;
       let offset = riderOffsetCache.get(key);
       if (!offset) {
         const box = measureModelBounds(mesh);
@@ -10471,8 +10475,18 @@ function createTellusWorld(
     }
     // Avatar user-scale easing (local slider + remote presence changes); settled groups no-op.
     tickAvatarScale(visitor, delta);
-    for (const mesh of remoteVisitorMeshes.values()) {
+    // Recheck as models stream in or move independently of a rider's presence packets.
+    const updateRiders = now >= nextRemoteRideUpdate;
+    if (updateRiders) nextRemoteRideUpdate = now + 100;
+    for (const [id, mesh] of remoteVisitorMeshes) {
       tickAvatarScale(mesh, delta);
+      if (!updateRiders) continue;
+      const remote = remoteVisitors.get(id);
+      if (!remote?.mountedThingId || !remote.position) continue;
+      const seat = remoteRidePosition(remote, thingById(remote.mountedThingId), riderPositionForThing);
+      const { x, y, z } = seat ?? groundedPosition(remote.position.x, remote.position.z, remote.position);
+      mesh.position.set(x, y, z);
+      avatarRigs.get(id)?.setMounted(Boolean(seat));
     }
     syncMeshes(now);
     const oceanMaterial = ocean.material;
@@ -10558,7 +10572,9 @@ function createTellusWorld(
       );
       const changedTerrainRegions = chunkRenderer.consumeChangedRegions();
       if (changedTerrainRegions.length) {
-        for (const peer of remoteVisitorMeshes.values()) {
+        for (const [id, peer] of remoteVisitorMeshes) {
+          // The seat pass handles grounding too when this mount is missing or stale.
+          if (remoteVisitors.get(id)?.mountedThingId) continue;
           const y = chunkRenderer.walkHeight(peer.position.x, peer.position.z);
           if (y !== null) peer.position.y = y;
         }

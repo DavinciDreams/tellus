@@ -348,6 +348,20 @@ export function buildWorldThingRuntimeProfile(
   };
 }
 
+/** Presence and world transforms arrive separately. A stale mount must never drag a visitor away. */
+export function remoteRidePosition(
+  presence: { position?: Vec3; mountedThingId?: string | null },
+  mount: GeneratedThing | undefined,
+  seat: (thing: GeneratedThing) => Vec3,
+): Vec3 | undefined {
+  const { position, mountedThingId } = presence;
+  if (!position || !mountedThingId || !mount || mount.id !== mountedThingId) return;
+  if (mount.generationStatus && !["local", "ready"].includes(mount.generationStatus)) return;
+  const distance = Math.hypot(mount.position.x - position.x, mount.position.z - position.z);
+  if (!(distance <= 1.5)) return;
+  return seat(mount);
+}
+
 export function seatPositionForWorldThing(
   thing: GeneratedThing,
   profile: WorldThingRuntimeProfile,
