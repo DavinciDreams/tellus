@@ -7868,3 +7868,15 @@ button.terrain-scatter-tile {
   .place-guide { display: block; overflow: auto; overscroll-behavior: contain; }
   .place-results { overflow: visible; }
 }
+
+.shore-post {
+  min-width: 0;
+  border-top: 1px solid #c9ac6255;
+  padding: 6px;
+  overflow-wrap: anywhere;
+}
+.shore-post summary { color: var(--hud-gold); cursor: pointer; font-weight: bold; }
+.shore-post textarea { display: block; width: 100%; box-sizing: border-box; background: #0b1d21; color: #fff7dd; }
+.shore-post button { margin: 4px 4px 0 0; padding: 5px; border: 1px solid #c9ac6277; background: #14312e; color: #fff7dd; }
+.shore-post button:disabled { opacity: .55; }
+.shore-post p { white-space: pre-wrap; margin: 6px 0; }

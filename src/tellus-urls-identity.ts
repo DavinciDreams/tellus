@@ -5,7 +5,7 @@ import { sessionAccountId } from "./tellus-auth";
 let pageVisitorId: string | undefined;
 let stableUserId: string | undefined;
 
-export function tellusWorldHttpUrl(route: "state" | "action"): string {
+export function tellusWorldHttpUrl(route: "state" | "action" | "history" | "shore"): string {
   // Carry the stable (anonymous) user id so private worlds bind to / gate on the visitor. The WS URL
   // inherits it because tellusWorldWebSocketUrl is derived from the "state" URL.
   return worldApiUrl(`/api/world/${encodeURIComponent(runtimeConfig.worldId)}/${route}?userId=${encodeURIComponent(tellusUserId())}`);

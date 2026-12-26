@@ -1,3 +1,5 @@
+import { ShorePost, WorldHistory } from "./ShorePost";
+import { shoreScene, swim, swimmer } from "./tellus-shore-scene";
 import { nearShore, wadingFloor } from "./tellus-shore";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -3964,7 +3966,7 @@ function createTellusWorld(
       position: { ...thing.position },
     })),
     logs: logs.slice(-80),
-    worldChat: worldChat.slice(-120),
+    worldChat: worldChat.slice(),
     generationProvider: runtimeConfig.generationProvider,
     playerGenerationProvider: runtimeConfig.playerGenerationProvider,
     agentGenerationProvider: runtimeConfig.agentGenerationProvider,
@@ -5441,7 +5443,7 @@ function createTellusWorld(
   const isInstanceCandidate = (thing: GeneratedThing): boolean => {
     if (thing.id === sailingThingId) return false;
     if (thing.petOwnerId) return false;
-    if (wildlifeConfigs.has(thing.id)) return false;
+    if (wildlifeConfigs.has(thing.id) || swimmer(thing)) return false;
     if (!thing.modelUrl || thing.generationStatus !== "ready") return false;
     const mesh = generatedMeshes.get(thing.id);
     if (!mesh) return false;
@@ -9756,7 +9758,20 @@ function createTellusWorld(
     });
   };
 
+  const post = shoreScene(scene, visitorId);
+  const riddenByVisitor = (id: string) => {
+    for (const remote of remoteVisitors.values()) if (remote.mountedThingId === id) return true;
+    return false;
+  };
+  const swimming = new WeakSet<THREE.Object3D>();
+  const swimWater = (x: number, z: number) => {
+    if (interiorObject || !showsWorldWaterSurface) return null;
+    const floor = isChunked ? chunkRenderer?.sampleHeight(x, z) : groundHeightAt(x, z);
+    if (floor == null || !Number.isFinite(floor)) return null;
+    return { level: waterLineAt(x, z), floor };
+  };
   const syncMeshes = (now: number) => {
+    post.tick(tellusWorldBackendAvailable && !interiorObject);
     const mountedThing = sailingThingId ? thingById(sailingThingId) : undefined;
     if (mountedThing && Number.isFinite(mountedThing.rotationY)) {
       avatarFacing = mountedThing.rotationY;
@@ -9772,6 +9787,14 @@ function createTellusWorld(
     for (const thing of generated) {
       const mesh = generatedMeshes.get(thing.id);
       if (mesh) updateGeneratedBuildingLod(thing, mesh);
+      if (mesh && thing.kind === "animal") {
+        const free = !wildlifeConfigs.has(thing.id) && !ambientPhysics.has(thing.id) &&
+          thing.id !== selectedThingId && thing.id !== draggingThingId && thing.id !== sailingThingId &&
+          thing.generationStatus === "ready" && swimmer(thing) && !riddenByVisitor(thing.id) &&
+          Math.hypot(visitorPosition.x - thing.position.x, visitorPosition.z - thing.position.z) < 55;
+        if (free && swim(thing, mesh, now, swimWater)) swimming.add(mesh);
+        else if (swimming.delete(mesh)) updateThingMeshPosition(thing);
+      }
     }
 
     updatePondRipples(
@@ -12941,6 +12964,7 @@ function createTellusWorld(
     }),
     destroy: () => {
       destroyed = true;
+      post.dispose();
       window.clearTimeout(loadingOverlaySafetyTimer);
       loadingOverlay.remove();
       window.clearInterval(textureRetryTimer);
@@ -18426,7 +18450,7 @@ function App(): React.ReactElement {
                     <time dateTime={new Date(message.sentAtMs).toISOString()}>{new Date(message.sentAtMs).toLocaleString()}</time>
                   </article>
                 );
-              }) : visibleWorldChat.slice(-24).map((message) => (
+              }) : visibleWorldChat.map((message) => (
                 <article
                   key={message.id}
                   className={`mini-chat-entry ${message.channel}`}
@@ -18472,6 +18496,12 @@ function App(): React.ReactElement {
                       : "No messages yet."}
                   </p>
                 </article>
+              )}
+              {worldChatChannel === "world" && (
+                <React.Fragment key={currentWorldId}>
+                  <WorldHistory />
+                  {snapshot.visitorId && <ShorePost visitor={snapshot.visitorId} />}
+                </React.Fragment>
               )}
             </div>
             <textarea
