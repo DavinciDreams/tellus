@@ -27,7 +27,15 @@ export const friendlyVisitorName = (
   if (selfVisitorId && visitorId === selfVisitorId && !visitorId.startsWith("agent:")) return "You";
   // "You" is local UI language, not a portable sender name. Older chat rows and anonymous sockets may
   // have put it on the wire; never let a remote visitor inherit it in this viewer.
-  if (name && name.toLowerCase() !== "you") return name;
+  if (name && name !== visitorId && name.toLowerCase() !== "you") return name;
+  if (visitorId.startsWith("mcp:")) {
+    // The first six characters collapse to "mcp:" plus two account characters.
+    // Include the whole identity in a stable label, even for sibling keys.
+    let hash = 2166136261;
+    for (const ch of visitorId) hash = Math.imul(hash ^ ch.charCodeAt(0), 16777619);
+    const tag = (hash >>> 0).toString(36).padStart(7, "0").slice(-5).toUpperCase();
+    return `Player ${tag}`;
+  }
   if (visitorId === "world") return "World";
   if (visitorId.startsWith("agent:")) return friendlyAgentNameFromId(visitorId);
   return `Player ${visitorId.slice(0, 6) || "nearby"}`;

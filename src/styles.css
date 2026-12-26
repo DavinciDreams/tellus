@@ -4674,6 +4674,25 @@ textarea::placeholder {
   font-size: 11px;
 }
 
+.asset-avatar-motion {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.asset-avatar-motion select,
+.asset-avatar-motion button {
+  border: 1px solid var(--hud-border-soft);
+  background: var(--hud-panel, #132a21);
+  color: var(--hud-text);
+  padding: 7px;
+  font: 600 13px/1.35 system-ui, sans-serif;
+}
+
+.asset-avatar-motion select { flex: 1; min-width: 0; }
+.asset-avatar-motion button { color: var(--hud-gold-bright); cursor: pointer; }
+.asset-avatar-motion button:disabled { opacity: 0.55; cursor: default; }
+
 .asset-avatar-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

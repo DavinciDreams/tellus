@@ -15,7 +15,9 @@ import {
   ModelAnimationLoop,
   PolylineGlowMaterialProperty,
   Rectangle,
-  Terrain,
+  TileMapServiceImageryProvider,
+  createWorldImageryAsync,
+  createWorldTerrainAsync,
   Transforms,
   Viewer,
 } from "cesium";
@@ -176,7 +178,7 @@ const routes: FlightRoute[] = [
   {
     id: "chaco",
     label: "Chaco Alignments",
-    subtitle: "Fly the route gates that mark sky-ground alignments over real terrain.",
+    subtitle: "Fly the route gates that mark sky-ground alignments at Chaco Canyon.",
     terrainFallbackM: CHACO_TERRAIN_FALLBACK_M,
     start: { lon: -107.967, lat: 36.056, altitudeM: 360, headingDeg: 38 },
     rings: [
@@ -240,7 +242,7 @@ const routes: FlightRoute[] = [
   {
     id: "mossman",
     label: "Mossman Cane Train",
-    subtitle: "Follow Mossman's 610 mm sugar-cane railway corridor over Queensland satellite terrain.",
+    subtitle: "Follow Mossman's 610 mm sugar-cane railway corridor in Queensland.",
     terrainFallbackM: MOSSMAN_TERRAIN_FALLBACK_M,
     start: { lon: 145.3694373, lat: -16.4500031, altitudeM: 180, headingDeg: 196 },
     track: [
@@ -668,6 +670,7 @@ style.textContent = `
     right: 18px;
     bottom: 18px;
     z-index: 5;
+    white-space: pre-line;
     max-width: 270px;
     color: var(--hud-text);
     background: var(--hud-bg-strong);
@@ -728,7 +731,7 @@ root.innerHTML = `
       <div class="df-tip">Drag to look · scroll to zoom · V view · hold W/S to climb or dive · Space brake</div>
     </div>
   </details>
-  <div class="df-status" data-status>${token ? "Loading Cesium terrain and flyer..." : "Missing VITE_CESIUM_ION_TOKEN in .env.local"}</div>
+  <div class="df-status" role="status"><strong data-map-detail>Loading Earth…</strong><div data-status>Loading flyer…</div></div>
 `;
 
 const viewer = new Viewer("dragon-flight-container", {
@@ -742,10 +745,43 @@ const viewer = new Viewer("dragon-flight-container", {
   sceneModePicker: false,
   selectionIndicator: false,
   timeline: false,
-  terrain: Terrain.fromWorldTerrain({
-    requestVertexNormals: true,
-  }),
+  baseLayer: false,
 });
+
+// A rejected or absent ion token must not leave the course floating in space.
+// Keep the bundled map underneath streamed tiles, including during service outages.
+viewer.scene.globe.baseColor = Color.fromCssColorString("#506657");
+const mapDetail = document.querySelector<HTMLElement>("[data-map-detail]")!;
+let relief = false;
+let satellite = false;
+let atlas = false;
+function describeEarth() {
+  mapDetail.textContent = satellite && relief ? "" :
+    [satellite ? "Satellite" : atlas ? "Basic Earth map" : "Globe only",
+      relief ? "3D terrain" : "flat terrain"].join(" · ");
+}
+void TileMapServiceImageryProvider.fromUrl("/cesium/Assets/Textures/NaturalEarthII")
+  .then(provider => {
+    viewer.imageryLayers.addImageryProvider(provider, 0);
+    atlas = true;
+  }).catch(() => { /* Retain a visible globe when the bundled map is unavailable. */ })
+  .finally(describeEarth);
+if (token) {
+  void createWorldImageryAsync().then(provider => {
+    viewer.imageryLayers.addImageryProvider(provider);
+    satellite = true;
+  }).catch(() => { /* The bundled map remains available. */ }).finally(describeEarth);
+  void createWorldTerrainAsync({ requestVertexNormals: true }).then(provider => {
+    viewer.terrainProvider = provider;
+    relief = true;
+    smoothedFlyerTerrainM = activeRoute.terrainFallbackM;
+    drawRings();
+    // Re-seat the route on sampled heights when terrain tiles finish streaming.
+    viewer.scene.globe.tileLoadProgressEvent.addEventListener((pending: number) => {
+      if (pending === 0 && activeRoute.rings.length) drawRings();
+    });
+  }).catch(() => { /* Retain the default ellipsoid. */ }).finally(describeEarth);
+}
 
 viewer.scene.globe.enableLighting = false;
 viewer.scene.globe.maximumScreenSpaceError = 2.5;
@@ -769,7 +805,7 @@ let cameraOrbitYawDeg = 0;
 let cameraElevationDeg = 20;
 let cameraZoom = 1;
 let pitchHoldSeconds = 0;
-let smoothedFlyerTerrainM = activeRoute.terrainFallbackM;
+let smoothedFlyerTerrainM = 0;
 const ringEntities = new Map<string, Entity>();
 const placeMarkers: Entity[] = [];
 let placeMarkerNumber = 0;
@@ -787,7 +823,7 @@ const state: FlightState = {
 
 function setStatus(message: string) {
   const status = document.querySelector<HTMLElement>("[data-status]");
-  if (status) status.innerHTML = message;
+  if (status) status.textContent = message.replaceAll("<br />", "\n");
 }
 
 function setStat(name: string, value: string) {
@@ -807,6 +843,7 @@ function cartographicFor(lon: number, lat: number, altitudeM: number): Cartograp
 }
 
 function terrainHeightAt(lon: number, lat: number): number {
+  if (!relief) return 0;
   const height = viewer.scene.globe.getHeight(cartographicFor(lon, lat, 0));
   return Number.isFinite(height) ? height ?? activeRoute.terrainFallbackM : activeRoute.terrainFallbackM;
 }
@@ -1059,7 +1096,7 @@ function flyToLocation(location: FlightLocation) {
   state.pitchDeg = 0;
   state.rollDeg = 0;
   state.completedRings.clear();
-  smoothedFlyerTerrainM = location.terrainFallbackM;
+  smoothedFlyerTerrainM = terrainHeightAt(location.lon, location.lat);
   setActiveRouteButtons();
   drawRings();
   spawnFlyer();
@@ -1070,7 +1107,7 @@ function flyToLocation(location: FlightLocation) {
 
 async function searchEarthLocation(query: string): Promise<FlightLocation | null> {
   if (geocoder) {
-    const result = (await geocoder.geocode(query))[0];
+    const result = (await geocoder.geocode(query).catch(() => []))[0];
     if (result) {
       const destination = result.destination;
       const cartographic = destination instanceof Cartesian3

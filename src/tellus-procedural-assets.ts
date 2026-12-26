@@ -143,6 +143,10 @@ export const buildProceduralModel = (
   // Clone shares geometry/material (cheap); transforms are per-instance.
   const clone = proto.clone(true);
   clone.userData.sharedProcedural = true;
+  // The simple archetypes are deterministic, single, opaque meshes. Buildings,
+  // animated plant presets and mirrors have additional per-placement behavior.
+  clone.userData.batchableArchetype = !parsed.building && !parsed.procPlant &&
+    clone.children.length === 1 && clone.children[0]?.constructor === THREE.Mesh;
   clone.traverse((child) => {
     child.userData.sharedProcedural = true;
   });
