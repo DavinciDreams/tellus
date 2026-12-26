@@ -68,6 +68,8 @@ import {
   type ProceduralBuildingType,
 } from "./tellus-proc-buildings";
 import { createAmbientPhysics, resolveObstacles, resolveRectObstacles, resolveSweptRectObstacles, type ObstacleCircle, type ObstacleRect } from "./tellus-physics";
+import { exteriorThreshold, nearWall, safeLanding, throughDoor, wallSlotFree } from "./tellus-doorway";
+import { doorwayViews, paintDoorway } from "./tellus-doorway-views";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { DRACOLoader } from "three/examples/jsm/loaders/DRACOLoader.js";
 import { MeshoptDecoder } from "three/examples/jsm/libs/meshopt_decoder.module.js";
@@ -325,7 +327,7 @@ import { loadGraphics } from "./tellus-graphics";
 // before ANY fetch fires — the /live WebSocket keeps the soft ?userId= identity instead.
 installSessionFetch();
 
-const PORTAL_ARRIVAL_EXIT_OFFSET = 4.5;
+
 const GENERATED_INTERIOR_SCENE_URL = "generated://interior-room";
 const GRAND_HALL_INTERIOR_SCENE_URL = "generated://interior-room?style=grand-hall";
 
@@ -2054,6 +2056,10 @@ function createTellusWorld(
   let preInteriorCameraMode: CameraMode | null = null;
   let profileInteriorSceneUrl = options.initialInteriorSceneUrl?.trim() || null;
   let portalPreviewTargetWorldId: string | null = null;
+  const doorViews = doorwayViews(runtimeConfig.worldApiBase, userId);
+  const postcardWorld = runtimeConfig.worldId;
+  let postcardAt = 0;
+  let capturedPostcard = false;
   type PortalPreview = {
     targetWorldId: string;
     scene: THREE.Scene;
@@ -2866,6 +2872,21 @@ function createTellusWorld(
     const anchor = portalAnchorThing(p);
     if (!anchor) return p.position;
     const offset = portalAnchorOffset(p, anchor);
+    // Historic wire offsets rotate in the opposite sense to Three.js. Only
+    // automatic +Z entrances have a known authored front. Respect manual edits.
+    if (p.target.kind === "interior" && offset.x === 0 && offset.z > 0 &&
+        (p.rotation?.y ?? 0) === 0 && parseProceduralModelUrl(anchor.modelUrl ?? "")?.building) {
+      const mesh = generatedMeshes.get(anchor.id);
+      const fitted = mesh && fittedModelDimensions(mesh);
+      const depth = fitted?.depth ?? Math.max(0, 2 * (offset.z - 0.28));
+      const plan = planAutomaticBuildingInteriorDoor({ worldId: p.worldId, thingId: anchor.id,
+        buildingLabel: anchor.prompt, position: anchor.position, rotationY: anchor.rotationY, fittedDepth: depth });
+      if (p.target.worldId === plan?.interiorWorldId) {
+        const { position } = exteriorThreshold(anchor.position, anchor.rotationY, 0, depth);
+        position.y = groundHeightAt(position.x, position.z) ?? anchor.position.y;
+        return position;
+      }
+    }
     const worldOffset = rotateXZ(offset, anchor.rotationY ?? 0);
     return {
       x: anchor.position.x + worldOffset.x,
@@ -2973,7 +2994,7 @@ function createTellusWorld(
       const pending = pendingPortalIds.has(p.id);
       const doorSurface = isDoorSurfacePortal(p);
       const markerKey = doorSurface
-        ? `door-surface:${pending ? "pending" : "ready"}`
+        ? JSON.stringify(["door-surface", pending, p.label, p.target.worldId])
         : `${p.target.kind === "interior" ? "interior" : "world"}:${pending ? "pending" : "ready"}`;
       let marker = portalMarkers.get(p.id);
       if (marker && marker.userData.portalMarkerKey !== markerKey) {
@@ -2986,6 +3007,23 @@ function createTellusWorld(
         marker = doorSurface ? makeWallDoorMarker(pending) : makePortalMarker(p.target.kind === "interior", pending);
         marker.userData.portalMarkerKey = markerKey;
         portalMarkers.set(p.id, marker);
+        marker.userData.doorSurface = doorSurface;
+        if (doorSurface && !pending) {
+          const face = marker.children.find(child => child.userData.portalDoorFace);
+          const title = p.label?.trim() || fallbackWorldDisplayName(p.target.worldId);
+          const canvas = paintDoorway(title, doorViews.get(p.target.worldId));
+          if (canvas && face instanceof THREE.Mesh && face.material instanceof THREE.MeshBasicMaterial) {
+            const texture = new THREE.CanvasTexture(canvas);
+            texture.colorSpace = THREE.SRGBColorSpace;
+            face.material.map = texture;
+            face.material.color.set(0xffffff);
+            face.material.opacity = 1;
+            face.material.transparent = false;
+            face.material.depthWrite = true;
+            face.material.toneMapped = false;
+            face.material.addEventListener("dispose", () => texture.dispose());
+          }
+        }
         portalMarkerGroup.add(marker);
       }
       marker.userData.portalId = p.id;
@@ -3011,41 +3049,41 @@ function createTellusWorld(
       portalMarkers.delete(id);
     }
   };
+  let nextDoorRefresh = 0;
   const portalProbePositions = (): Vec3[] => {
     const mounted = sailingThingId ? thingById(sailingThingId) : undefined;
     return mounted ? [visitorPosition, mounted.position] : [visitorPosition];
   };
   const doorSurfacePortalContainsPoint = (p: WorldPortal, point: Vec3): boolean => {
     const pose = portalDoorSurfacePose(p);
-    const dx = point.x - pose.position.x;
-    const dz = point.z - pose.position.z;
-    const normalX = Math.sin(pose.rotationY);
-    const normalZ = Math.cos(pose.rotationY);
-    const rightX = Math.cos(pose.rotationY);
-    const rightZ = -Math.sin(pose.rotationY);
-    const forward = dx * normalX + dz * normalZ;
-    const lateral = dx * rightX + dz * rightZ;
-    const heightScale = clamp(p.radius / 1.7, 0.55, 2.4);
-    const halfWidth = Math.max(0.85, Math.min(1.35, p.radius * 0.62));
-    return (
-      Math.abs(lateral) <= halfWidth &&
-      forward >= -0.42 &&
-      forward <= 0.72 &&
-      point.y >= pose.position.y - 0.35 &&
-      point.y <= pose.position.y + 3.35 * heightScale
-    );
+    return throughDoor(point, pose.position, pose.rotationY, p.radius);
   };
-  const doorSurfacePortalContainsVisitor = (p: WorldPortal): boolean =>
-    portalProbePositions().some((point) => doorSurfacePortalContainsPoint(p, point));
+  const doorSurfacePortalContainsVisitor = (p: WorldPortal): boolean => {
+    const marker = portalMarkers.get(p.id);
+    return portalProbePositions().some(point =>
+      (!marker || distance2D(point, marker.position) <= 4) && doorSurfacePortalContainsPoint(p, point));
+  };
 
   // Called each frame: auto-enter when the player crosses a portal doorway surface.
   const updatePortals = (now: number) => {
+    // Keep the drawn entrance aligned after a late model load or a resize.
+    if (now >= nextDoorRefresh) {
+      nextDoorRefresh = now + 350;
+      for (const p of worldPortals) {
+        if (!p.anchorThingId) continue;
+        const marker = portalMarkers.get(p.id);
+        if (!marker?.userData.doorSurface) continue;
+        const pose = portalDoorSurfacePose(p);
+        marker.position.copy(pose.position);
+        marker.rotation.y = pose.rotationY;
+      }
+    }
     for (const marker of portalMarkers.values()) {
-      if (marker.userData.portalMarkerKey?.startsWith?.("door-surface:")) {
+      if (marker.userData.doorSurface) {
         const face = marker.children.find((child) => child.userData.portalDoorFace);
         if (face) {
           const mat = (face as THREE.Mesh).material;
-          if (mat instanceof THREE.MeshBasicMaterial) mat.opacity = 0.32 + Math.sin(now * 0.002) * 0.08;
+          if (mat instanceof THREE.MeshBasicMaterial && !mat.map) mat.opacity = 0.32 + Math.sin(now * 0.002) * 0.08;
         }
       } else {
         marker.rotation.y = now * 0.00025;
@@ -3067,7 +3105,7 @@ function createTellusWorld(
       const near = isDoorSurfacePortal(p)
         ? doorSurfacePortalContainsVisitor(p)
         : portalProbePositions().some(
-            (point) => distance2D(point, portalAnchorPosition(p)) <= Math.max(1.2, p.radius),
+            (point) => distance2D(point, portalAnchorPosition(p)) <= Math.min(0.95, Math.max(0.4, p.radius)),
           );
       if (near) {
         nearId = p.id;
@@ -4591,41 +4629,20 @@ function createTellusWorld(
     const occupied = Array.from(remoteVisitors.values())
       .map((presence) => presence.position)
       .filter((position): position is Vec3 => Boolean(position));
-    // Treat each portal as a no-spawn zone (radius + a margin) so arrivals don't land in a trigger
-    // volume and immediately bounce back through it.
-    const portalZones = worldPortals.map((p) => {
-      const pos = portalAnchorPosition(p);
-      return { pos, r: Math.max(1.2, p.radius) + 1.2 };
+    // Use the same rendered threshold for spawn clearance, walking and the map.
+    const doors = worldPortals.map(p => {
+      const pose = portalDoorSurfacePose(p);
+      return { pos: pose.position, yaw: pose.rotationY, radius: isDoorSurfacePortal(p) ? 1.85 : 2.1 };
     });
-    const isClear = (candidate: Vec3): boolean =>
-      occupied.every((position) => distance2D(candidate, position) >= 2.4) &&
-      portalZones.every((zone) => distance2D(candidate, zone.pos) >= zone.r);
-    let best = groundedPosition(x, z, visitorPosition);
-    if (isClear(best)) return best;
-    const golden = Math.PI * (3 - Math.sqrt(5));
-    for (let i = 0; i < 24; i++) {
-      const radius = 2.6 + Math.floor(i / 8) * 1.8;
-      const angle = i * golden;
-      const candidate = groundedPosition(
-        x + Math.cos(angle) * radius,
-        z + Math.sin(angle) * radius,
-        visitorPosition,
-      );
-      if (isClear(candidate)) return candidate;
-      if (
-        occupied.reduce(
-          (nearest, position) => Math.min(nearest, distance2D(candidate, position)),
-          Number.POSITIVE_INFINITY,
-        ) >
-        occupied.reduce(
-          (nearest, position) => Math.min(nearest, distance2D(best, position)),
-          Number.POSITIVE_INFINITY,
-        )
-      ) {
-        best = candidate;
-      }
-    }
-    return best;
+    const bounds = interiorObject ? interiorPlacementBounds(1.1) : null;
+    const land = (px: number, pz: number) => interiorObject
+      ? { x: px, z: pz, y: interiorPlacementFloorHeightAt(px, pz, 0) ?? 0 }
+      : groundedPosition(px, pz, visitorPosition);
+    return safeLanding(x, z, bounds, land, candidate =>
+      occupied.every(pos => distance2D(candidate, pos) >= 2.4) &&
+      doors.every(door => distance2D(candidate, door.pos) >= door.radius) &&
+      !generated.some(thing => generatedThingSuppressesVegetation(thing) && pointInsideBuildingFootprint(thing, candidate)),
+    doors);
   };
 
   const sendPresenceUpdate = (force = false) => {
@@ -6191,6 +6208,7 @@ function createTellusWorld(
       thing.modelUrl ?? "",
       mesh?.uuid ?? "missing",
       thing.scale.toFixed(3),
+      mesh?.position.x, mesh?.position.z,
       (thing.rotationY ?? 0).toFixed(3),
     ].join(":");
     const cached = footprintCache.get(key);
@@ -9301,15 +9319,16 @@ function createTellusWorld(
     yaw: number,
   ) => {
     if (hx <= 0.12 || hz <= 0.12) return;
-    const cos = Math.cos(thing.rotationY);
-    const sin = Math.sin(thing.rotationY);
+    // Physics uses positive X-to-Z rotation. A Three.js Y rotation turns +Z toward +X.
+    const cos = Math.cos(-thing.rotationY);
+    const sin = Math.sin(-thing.rotationY);
     list.push({
       ownerId: thing.id,
       x: centerX + localX * cos - localZ * sin,
       z: centerZ + localX * sin + localZ * cos,
       hx,
       hz,
-      yaw: thing.rotationY + yaw,
+      yaw: -thing.rotationY + yaw,
     });
   };
 
@@ -9335,19 +9354,19 @@ function createTellusWorld(
     addWholeWall("right");
     return walls;
   };
-  const pointInsideBuildingFootprint = (thing: GeneratedThing, point: { x: number; z: number }): boolean => {
+  function pointInsideBuildingFootprint(thing: GeneratedThing, point: { x: number; z: number }): boolean {
     const fp = thingFootprint(thing);
     if (!fp || fp.height < 1.4 || fp.radius < 1.0) return false;
     const halfWidth = clamp(fp.width / 2, 1.4, 26);
     const halfDepth = clamp(fp.depth / 2, 1.4, 26);
-    const cos = Math.cos(-(thing.rotationY ?? 0));
-    const sin = Math.sin(-(thing.rotationY ?? 0));
+    const cos = Math.cos(thing.rotationY ?? 0);
+    const sin = Math.sin(thing.rotationY ?? 0);
     const dx = point.x - fp.centerX;
     const dz = point.z - fp.centerZ;
     const localX = dx * cos - dz * sin;
     const localZ = dx * sin + dz * cos;
     return Math.abs(localX) < halfWidth && Math.abs(localZ) < halfDepth;
-  };
+  }
   const currentObstacles = (): ObstacleCircle[] => {
     const nowMs = performance.now();
     if (nowMs - obstacleCacheAt > 500) {
@@ -9384,9 +9403,15 @@ function createTellusWorld(
     return obstacleCache;
   };
 
-  const currentBuildingWallObstacles = (): ObstacleRect[] => {
+  const nearbyWalls: ObstacleRect[] = [];
+  const currentBuildingWallObstacles = (x: number, z: number): ObstacleRect[] => {
     currentObstacles();
-    return buildingWallObstacleCache;
+    const reach = Math.hypot(x - visitorPosition.x, z - visitorPosition.z) + 0.6;
+    nearbyWalls.length = 0;
+    for (const wall of buildingWallObstacleCache) {
+      if (nearWall(visitorPosition.x, visitorPosition.z, wall, reach)) nearbyWalls.push(wall);
+    }
+    return nearbyWalls;
   };
 
   // Bounded auto-retry for models whose textures failed during a load burst (KTX2 contention):
@@ -9599,37 +9624,12 @@ function createTellusWorld(
         z: desiredZ,
       });
       pushed = { x: moved.position.x, z: moved.position.z };
-      pushed = resolveSweptRectObstacles(
-        visitorPosition.x,
-        visitorPosition.z,
-        pushed.x,
-        pushed.z,
-        0.08,
-        currentBuildingWallObstacles(),
-      );
-      pushed = resolveRectObstacles(
-        pushed.x,
-        pushed.z,
-        0.08,
-        currentBuildingWallObstacles(),
-      );
     } else {
       pushed = resolveObstacles(desiredX, desiredZ, 0.5, currentObstacles());
-      pushed = resolveSweptRectObstacles(
-        visitorPosition.x,
-        visitorPosition.z,
-        pushed.x,
-        pushed.z,
-        0.08,
-        currentBuildingWallObstacles(),
-      );
-      pushed = resolveRectObstacles(
-        pushed.x,
-        pushed.z,
-        0.08,
-        currentBuildingWallObstacles(),
-      );
     }
+    const walls = currentBuildingWallObstacles(pushed.x, pushed.z);
+    pushed = resolveSweptRectObstacles(visitorPosition.x, visitorPosition.z, pushed.x, pushed.z, 0.08, walls);
+    pushed = resolveRectObstacles(pushed.x, pushed.z, 0.08, walls);
     if (
       isChunked &&
       chunkRenderer &&
@@ -10865,6 +10865,14 @@ function createTellusWorld(
         try {
           renderPortalPreview();
           renderer.render(scene, camera);
+          if (!capturedPostcard && worldReadyFired && !document.hidden && !useWebGPU) {
+            if (!postcardAt) postcardAt = now + 1200;
+            if (now >= postcardAt && runtimeConfig.worldId === postcardWorld && userId === tellusUserId()) {
+              capturedPostcard = true;
+              try { doorViews.capture(postcardWorld, renderer.domElement as HTMLCanvasElement); }
+              catch { /* A blocked canvas read leaves a destination plaque. */ }
+            }
+          }
         } finally {
           if (gpuTimerActive) endWebGlGpuTimer();
         }
@@ -11085,6 +11093,10 @@ function createTellusWorld(
         const portalId = createInteriorWallDoorAt(target, wallDoorPlacement.targetWorldId, wallDoorPlacement.label);
         setInteriorWallDoorPlacement(null);
         if (portalId) announcePortalSelection(portalId);
+      } else {
+        addLog({ agentId: "world", agentName: "Tellus", tool: "interact",
+          text: "Choose a clear wall on this floor with space for a doorway, away from corners and other doors." });
+        publish();
       }
       return;
     }
@@ -11354,18 +11366,23 @@ function createTellusWorld(
       if (!n) continue;
       const worldN = n.clone().applyNormalMatrix(new THREE.Matrix3().getNormalMatrix(h.object.matrixWorld)).normalize();
       if (Math.abs(worldN.y) > 0.25) continue;
-      const axisX = Math.abs(worldN.x) > Math.abs(worldN.z);
-      const floorY = interiorPlacementFloorHeightAt(h.point.x, h.point.z, visitorPosition.y) ?? Math.max(0, visitorPosition.y);
-      const x = axisX
-        ? h.point.x + Math.sign(worldN.x || 1) * 0.12
-        : bounds
-          ? clamp(h.point.x, bounds.minX, bounds.maxX)
-          : h.point.x;
-      const z = axisX
-        ? bounds
-          ? clamp(h.point.z, bounds.minZ, bounds.maxZ)
-          : h.point.z
-        : h.point.z + Math.sign(worldN.z || 1) * 0.12;
+      // Project onto the walkable side. Sampling exactly at the wall can hit
+      // its top or miss the floor. Keep diagonal walls aligned with their normal.
+      const normal = Math.hypot(worldN.x, worldN.z);
+      if (normal < 0.9) continue;
+      const nx = worldN.x / normal;
+      const nz = worldN.z / normal;
+      const x = h.point.x + nx * 0.18;
+      const z = h.point.z + nz * 0.18;
+      const approachX = x + nx * 0.8;
+      const approachZ = z + nz * 0.8;
+      const floorY = interiorPlacementFloorHeightAt(approachX, approachZ, visitorPosition.y);
+      if (floorY === null || Math.abs(floorY - visitorPosition.y) > 1.35) return null;
+      const side = Math.abs(nx) > Math.abs(nz) ? z : x;
+      if (bounds && (Math.abs(nx) > Math.abs(nz)
+        ? side < bounds.minZ || side > bounds.maxZ
+        : side < bounds.minX || side > bounds.maxX)) return null;
+      if (!wallSlotFree({ x, y: floorY, z }, worldPortals.map(p => portalDoorSurfacePose(p).position))) return null;
       return {
         position: { x, y: floorY, z },
         rotationY: Math.atan2(worldN.x, worldN.z),
@@ -12413,7 +12430,21 @@ function createTellusWorld(
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(frame),
-      }).catch(() => undefined);
+      }).then(async response => {
+        if (!response.ok) throw new Error("Portal unavailable");
+        const patch = await response.json();
+        if (destroyed) return;
+        const entered = portalEnteredFromWorldPatch(patch);
+        if (!entered || entered.portalId !== id || entered.fromWorldId !== runtimeConfig.worldId) {
+          throw new Error("Entry not confirmed");
+        }
+        pendingPortalSwitch = entered;
+        publish();
+      }).catch(() => {
+        if (destroyed) return;
+        addLog({ agentId: "world", agentName: "Tellus", tool: "interact", text: "Portal entry was not confirmed. Try again." });
+        publish();
+      });
     }
   };
 
@@ -12522,7 +12553,7 @@ function createTellusWorld(
           fittedDepth: dimensions.depth,
         })
       : null;
-    if (!plan) {
+    if (!plan || !dimensions) {
       addLog({
         agentId: "world",
         agentName: "Tellus",
@@ -12533,6 +12564,8 @@ function createTellusWorld(
       return;
     }
 
+    const { position } = exteriorThreshold(thing.position, thing.rotationY, 0, dimensions.depth);
+    position.y = groundHeightAt(position.x, position.z) ?? thing.position.y;
     const portalId = makeId("door");
     pendingAutomaticBuildingDoors.set(portalId, thing.prompt);
     sendPortalUpsert(
@@ -12540,7 +12573,7 @@ function createTellusWorld(
         id: portalId,
         worldId: runtimeConfig.worldId,
         label: plan.label,
-        position: plan.position,
+        position,
         radius: 1.35,
         rotation: { x: 0, y: plan.rotationY, z: 0 },
         target: {
@@ -12623,11 +12656,21 @@ function createTellusWorld(
       },
     });
   };
+  const thresholdForSelection = (anchor?: GeneratedThing) => {
+    if (interiorObject || !anchor || !isBuildingThing(anchor)) return;
+    const fp = thingFootprint(anchor);
+    if (!fp) return;
+    const pose = exteriorThreshold(anchor.position, anchor.rotationY, fp.width, fp.depth, visitorPosition);
+    const { position } = pose;
+    position.y = groundHeightAt(position.x, position.z) ?? anchor.position.y;
+    return pose;
+  };
   const createPortalHere = (targetWorldId: string, label?: string) => {
     const target = targetWorldId.trim();
     if (!target) return;
     const anchor = selectedThingId ? thingById(selectedThingId) : undefined;
-    const position = anchor
+    const threshold = thresholdForSelection(anchor);
+    const position = threshold?.position ?? (anchor
       ? {
           x: Math.round(anchor.position.x + Math.sin(yaw) * Math.max(1.2, anchor.scale * 0.8)),
           y: anchor.position.y,
@@ -12637,7 +12680,7 @@ function createTellusWorld(
           x: Math.round(visitorPosition.x),
           y: visitorPosition.y ?? SEA_LEVEL,
           z: Math.round(visitorPosition.z),
-        };
+        });
     if (!anchor) position.y = groundHeightAt(position.x, position.z) ?? position.y;
     const anchorOffset = anchor
       ? rotateXZ(
@@ -12656,7 +12699,7 @@ function createTellusWorld(
       label: (label || target).slice(0, 48),
       position,
       radius: 1.7,
-      rotation: { x: 0, y: anchor ? yaw - (anchor.rotationY ?? 0) : yaw, z: 0 },
+      rotation: { x: 0, y: anchor ? (threshold?.rotationY ?? yaw) - (anchor.rotationY ?? 0) : yaw, z: 0 },
       target: { kind: "world", worldId: target },
       ...(anchor ? { anchorThingId: anchor.id, anchorOffset } : {}),
     });
@@ -12709,7 +12752,8 @@ function createTellusWorld(
       announcePortalSelection(portalId);
       return;
     }
-    const position = anchor
+    const threshold = thresholdForSelection(anchor);
+    const position = threshold?.position ?? (anchor
       ? {
           x: anchor.position.x + Math.sin(yaw) * Math.max(1.25, anchor.scale * 0.8),
           y: anchor.position.y,
@@ -12719,7 +12763,7 @@ function createTellusWorld(
           Math.round(visitorPosition.x + Math.sin(yaw) * 1.4),
           Math.round(visitorPosition.z + Math.cos(yaw) * 1.4),
           visitorPosition,
-        );
+        ));
     const anchorOffset = anchor
       ? rotateXZ(
           {
@@ -12737,7 +12781,7 @@ function createTellusWorld(
       label: (label || "Door").slice(0, 48),
       position,
       radius: 1.7,
-      rotation: { x: 0, y: anchor ? yaw - (anchor.rotationY ?? 0) : yaw, z: 0 },
+      rotation: { x: 0, y: anchor ? (threshold?.rotationY ?? yaw) - (anchor.rotationY ?? 0) : yaw, z: 0 },
       target,
       ...(anchor ? { anchorThingId: anchor.id, anchorOffset } : {}),
     });
@@ -13011,6 +13055,8 @@ function createTellusWorld(
       transformControls?.dispose();
       disposeWallDoorPlacementGhost();
       disposePortalPreview();
+      for (const marker of portalMarkers.values()) disposeObject(marker);
+      portalMarkers.clear();
       disposeWebGlGpuTimer();
       const disposePondSimulation = pondWater.userData.disposePondSimulation as
         | (() => void)
@@ -15743,15 +15789,7 @@ function App(): React.ReactElement {
     url.searchParams.set("z", String(Math.round(z)));
     return url.toString();
   };
-  const portalArrivalPosition = (x: number, z: number) => {
-    const len = Math.hypot(x, z);
-    const dx = len > 0.001 ? x / len : 1;
-    const dz = len > 0.001 ? z / len : 0;
-    return {
-      x: x + dx * PORTAL_ARRIVAL_EXIT_OFFSET,
-      z: z + dz * PORTAL_ARRIVAL_EXIT_OFFSET,
-    };
-  };
+
   const transferMountedThing = (
     thing: GeneratedThing | undefined,
     arrival: { x: number; z: number } | null,
@@ -15802,7 +15840,7 @@ function App(): React.ReactElement {
       : undefined;
     const arrival =
       ps.spawn && !(isChunkedWorldId(ps.toWorldId) && Math.hypot(ps.spawn.x, ps.spawn.z) < 1)
-        ? portalArrivalPosition(ps.spawn.x, ps.spawn.z)
+        ? { x: ps.spawn.x, z: ps.spawn.z }
         : null;
     // Pets travel independently of the portal timer, including a ridden companion.
     const ridingPet = mountedThing && ownPet(mountedThing, tellusUserId()) ? mountedThing.id : undefined;
