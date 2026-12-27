@@ -43,6 +43,7 @@ import {
   X,
 } from "lucide-react";
 import * as THREE from "three";
+import { pickWorldHit } from "./tellus-world-picking";
 import type { TilesRenderer as TilesRendererInstance } from "3d-tiles-renderer/three";
 import { TransformControls } from "three/examples/jsm/controls/TransformControls.js";
 import {
@@ -524,7 +525,7 @@ function portalRejectionMessage(reason: string): string {
 function createTellusWorld(
   container: HTMLElement,
   onSnapshot: (snapshot: TellusSnapshot) => void,
-  options: { initialInteriorSceneUrl?: string; ridingPet?: string } = {},
+  options: { initialInteriorSceneUrl?: string; ridingPet?: string; onAssetSelected?: () => void } = {},
 ): TellusWorldApi {
   let destroyed = false;
   let animationId = 0;
@@ -5658,17 +5659,6 @@ function createTellusWorld(
     if (mesh) mesh.visible = true;
   };
 
-  // Resolve an InstancedMesh raycast hit (pool + instanceId) back to a thing id.
-  const resolveInstancedHit = (
-    instanced: THREE.InstancedMesh,
-    instanceId: number,
-  ): string | undefined => {
-    const modelUrl = instanced.userData.tellusInstancePool;
-    if (typeof modelUrl !== "string") return undefined;
-    const pool = instancePools.get(modelUrl);
-    return pool?.slotToThing.get(instanceId);
-  };
-
   // Re-decide folding for every ready static placement that shares `modelUrl`. Folds in when ≥2 qualify and
   // the thing isn't selected; pops out the selected one and (when <2 qualify) the lone remaining one.
   const reevaluateInstanceGroup = (modelUrl: string | undefined) => {
@@ -7488,6 +7478,7 @@ function createTellusWorld(
   const selectGenerated = (id?: string) => {
     const previousSelectedId = selectedThingId;
     selectedThingId = id && thingById(id) ? id : undefined;
+    if (selectedThingId) options.onAssetSelected?.();
     // Pop the newly-selected thing OUT (regular mesh visible) BEFORE attaching TransformControls, and re-fold
     // the previously-selected thing's group. No-op unless instancing is on.
     reevaluateInstancingForSelection(previousSelectedId, selectedThingId);
@@ -7501,6 +7492,7 @@ function createTellusWorld(
     if (!thing) return;
     const previousSelectedId = selectedThingId;
     selectedThingId = id;
+    options.onAssetSelected?.();
     reevaluateInstancingForSelection(previousSelectedId, selectedThingId);
     const distance = Math.hypot(thing.position.x, thing.position.z);
     const offset =
@@ -8815,6 +8807,7 @@ function createTellusWorld(
     scene.add(mesh);
     const previousSelectedId = selectedThingId;
     selectedThingId = thing.id;
+    options.onAssetSelected?.();
     reevaluateInstancingForSelection(previousSelectedId, selectedThingId);
     syncTransformControls();
     addLog({
@@ -11166,22 +11159,22 @@ function createTellusWorld(
     // Object grab: Ctrl/Cmd + drag on a mouse picks up ANY object (auto-selecting it); plain drag is
     // ALWAYS camera orbit so the two never fight. Touch (no modifier keys) keeps the old rule: press
     // the already-selected object to drag it.
-    const portalId = pickPortalIdAtPointer(event);
-    if (portalId) {
-      event.preventDefault();
-      announcePortalSelection(portalId);
-      return;
-    }
     const wantsGrab =
       event.pointerType === "touch"
         ? Boolean(selectedThingId)
         : event.ctrlKey || event.metaKey;
-    if (wantsGrab) {
-      const hit = pickThingIdAtPointer(event);
+    const hit = pickAtPointer(event, wantsGrab ? "grab" : "press");
+    if (hit?.kind === "portal") {
+      event.preventDefault();
+      announcePortalSelection(hit.id);
+      return;
+    }
+    if (wantsGrab && hit?.kind === "asset") {
       const targetId =
-        event.pointerType === "touch" ? (hit === selectedThingId ? hit : null) : hit;
+        event.pointerType === "touch" ? (hit.id === selectedThingId ? hit.id : null) : hit.id;
       if (targetId && sailingThingId !== targetId && !ambientPhysics.has(targetId)) {
         if (selectedThingId !== targetId) selectGenerated(targetId);
+        else options.onAssetSelected?.();
         draggingThingId = targetId;
         dragMoved = false;
         container.style.cursor = "grabbing";
@@ -11242,57 +11235,10 @@ function createTellusWorld(
     );
   };
 
-  const pickThingIdAtPointer = (event: PointerEvent): string | null => {
+  const pickAtPointer = (event: PointerEvent, mode: "press" | "grab" | "tap") => {
     setPointerNdcFromEvent(event);
     raycaster.setFromCamera(pointerNdc, camera);
-    // Raycast both the regular meshes (the visible, non-instanced ones) AND the pool InstancedMeshes. Hidden
-    // (instanced) regular meshes are skipped automatically by THREE since they're `visible = false`, so a
-    // folded thing is only ever hit through its InstancedMesh — no double-selection.
-    const targets: THREE.Object3D[] = [...generatedMeshes.values()];
-    for (const pool of instancePools.values()) {
-      for (const inst of pool.instanced) targets.push(inst);
-    }
-    const intersections = raycaster.intersectObjects(targets, true);
-    for (const intersection of intersections) {
-      // Instanced hit: resolve (pool, instanceId) → thing id.
-      if (
-        intersection.object instanceof THREE.InstancedMesh &&
-        typeof intersection.instanceId === "number"
-      ) {
-        const instancedThingId = resolveInstancedHit(
-          intersection.object,
-          intersection.instanceId,
-        );
-        if (instancedThingId) return instancedThingId;
-        continue;
-      }
-      let object: THREE.Object3D | null = intersection.object;
-      while (object) {
-        const tellusId = object.userData.tellusId;
-        if (typeof tellusId === "string") return tellusId;
-        object = object.parent;
-      }
-    }
-    return null;
-  };
-
-  const pickPortalIdAtPointer = (event: PointerEvent): string | null => {
-    setPointerNdcFromEvent(event);
-    raycaster.setFromCamera(pointerNdc, camera);
-    const intersections = raycaster.intersectObjects([...portalMarkers.values()], true);
-    for (const intersection of intersections) {
-      let object: THREE.Object3D | null = intersection.object;
-      while (object) {
-        const portalId = object.userData.portalId;
-        if (typeof portalId === "string") return portalId;
-        object = object.parent;
-      }
-    }
-    return null;
-  };
-
-  const selectGeneratedAtPointer = (event: PointerEvent) => {
-    selectGenerated(pickThingIdAtPointer(event) ?? undefined);
+    return pickWorldHit(raycaster, generatedMeshes, instancePools.values(), portalMarkers, mode);
   };
 
   // ── Drag-to-move: press on the ALREADY-SELECTED object and drag — it follows the pointer across
@@ -11509,7 +11455,7 @@ function createTellusWorld(
     // A short press that's tap-eligible (left button / touch) selects an object or walks to the ground.
     // Right-button releases fall through (they only look), so they never walk or change selection.
     if (isDragging && tapEligible && pointerTravel < 6) {
-      const pickedThingId = pickThingIdAtPointer(event);
+      const pickedThingId = pickAtPointer(event, "tap")?.id;
       selectGenerated(pickedThingId ?? undefined);
       if (
         !pickedThingId &&
@@ -17007,7 +16953,11 @@ function App(): React.ReactElement {
           delete pendingInteriorSceneUrlsRef.current[activeWorldId];
         }
         const portalTransfer = pendingPortalTransfersRef.current[activeWorldId];
-        world = createTellusWorld(container, setSnapshot, { initialInteriorSceneUrl, ridingPet: portalTransfer?.ridingPet });
+        world = createTellusWorld(container, setSnapshot, {
+          initialInteriorSceneUrl,
+          ridingPet: portalTransfer?.ridingPet,
+          onAssetSelected: () => setSelectedPortalId(""),
+        });
         worldRef.current = world;
         const mountedWorld = world;
         if (portalTransfer) {
@@ -17621,6 +17571,13 @@ function App(): React.ReactElement {
     if (portalTargetWorldId && portalTargetOptions.includes(portalTargetWorldId)) return;
     setPortalTargetWorldId(portalTargetOptions[0] ?? "");
   }, [portalTargetOptions.join("\n"), portalTargetWorldId]);
+  useEffect(() => {
+    if (!selectedPortalId) return;
+    // Keep the prior selection as an attachment target, but never let the
+    // hidden Move tool reposition it while portal controls are in front.
+    setMoveModeActive(false);
+    worldRef.current?.setMoveMode(null);
+  }, [selectedPortalId]);
   useEffect(() => {
     if (!selectedPortalId) return;
     if ((snapshot.portals ?? []).some((portal) => portal.id === selectedPortalId)) return;
